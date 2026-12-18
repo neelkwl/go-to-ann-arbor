@@ -47,6 +47,12 @@ import { GolfPlay } from './golf-play.js';
 import { FishingPlay } from './fishing-play.js';
 import { GamepadControls } from './gamepad-controls.js';
 import { createSecondPlayer, createSplitView } from './split-screen.js';
+import { createNet } from './net.js';
+import { createRemotePlayers } from './net-players.js';
+import { createCheats } from './cheats.js';
+import { createCraters } from './craters.js';
+import { createRaces, RACE_FINISHES } from './races.js';
+import { MODES as NET_MODES } from './net-protocol.js';
 import { CameraSystem, CAMERA_PRESETS } from './cameras.js';
 import { LightingSystem, sunTimes } from './lighting.js';
 import { createKnockdowns } from './knockdowns.js';
@@ -1234,6 +1240,86 @@ async function initApp() {
   // a camera kept from an earlier run takes this tier's reach (the Xbox's is shorter: device-tier.js)
   if (keptCamera.far !== (TIER.far || 60000)) { keptCamera.far = TIER.far || 60000; keptCamera.updateProjectionMatrix(); }
   const cameraSystem = new CameraSystem(renderer.domElement, controllerManager, keptCamera);
+  // play together: a room joined by code, the other players near this one drawn where they are (net.js, net-players.js)
+  const remotePlayers = createRemotePlayers({ scene, cm: controllerManager });
+  const net = createNet({ log, onRoom: (s) => showRoom(s), onRace: (m) => races.onMessage(m) });
+  // races in the room (races.js): the map and the travel buttons are built further down, and asked for only once a race
+  // comes; and the map may not be there yet when a key comes during the start
+  const mapOpen = () => { try { return mapSystem.isFullMapOpen; } catch { return true; } };
+  const races = createRaces({ scene, cm: controllerManager, net, log, mapOpen,
+    teleport: (x, z, h) => teleportTo(x, z, h), selectMode: (m) => selectMode(m),
+    setWaypoint: (w) => { try { mapSystem.waypoint = w; } catch { /* not built yet */ } },
+    notice: (t, secs) => showNotice(t, secs) });
+  const netEuler = new THREE.Euler();
+  const netMe = { mode: 0, x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
+  function netFrame(dt) {
+    const cm = controllerManager, e = cm.getActiveEntity();
+    if (e) {
+      netMe.mode = NET_MODES.indexOf(cm.activeMode);
+      if (cm.activeMode === 'person' || !e.mesh) {
+        netMe.x = e.position.x; netMe.y = e.position.y; netMe.z = e.position.z;
+        netMe.yaw = e.heading; netMe.pitch = netMe.roll = 0;
+      } else {
+        netEuler.setFromQuaternion(e.mesh.quaternion, 'YXZ');
+        netMe.x = e.mesh.position.x; netMe.y = e.mesh.position.y; netMe.z = e.mesh.position.z;
+        netMe.yaw = netEuler.y; netMe.pitch = netEuler.x; netMe.roll = netEuler.z;
+      }
+    }
+    net.update(dt, netMe.mode >= 0 && e ? netMe : null);
+    remotePlayers.update(dt, net.others(), cameraSystem.camera, renderer.domElement);
+    races.update();
+  }
+  // The Together panel: host a room, join one by its code, start it (no one joins after), who's in
+  function showRoom(s) {
+    const box = document.getElementById('together-body');
+    if (!box) return;
+    const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    if (s.status === 'off') {
+      box.innerHTML = `<label class="net-row">Your name <input id="net-name" maxlength="20" value="${esc(net.name)}" placeholder="Player"></label>
+        <button id="net-host" class="pop-item" type="button"><span class="pop-name">Host a room</span><span class="pop-sub">Get a code to give your friends</span></button>
+        <div class="net-row"><input id="net-code" maxlength="8" placeholder="Room code" autocomplete="off"><button id="net-join" class="tool-btn" type="button">Join</button></div>`;
+      const saveName = () => net.setName(document.getElementById('net-name').value);
+      document.getElementById('net-host').onclick = () => { saveName(); net.host(); };
+      document.getElementById('net-join').onclick = () => { saveName(); net.join(document.getElementById('net-code').value); };
+      return;
+    }
+    const iHost = s.myId && s.myId === s.hostId;
+    const who = s.players.map((p) => `<li>${esc(p.name)}${p.id === s.hostId ? ' (host)' : ''}${p.id === s.myId ? ' (you)' : ''}</li>`).join('');
+    box.innerHTML = `<div class="net-code">Room <b>${esc(s.code)}</b></div>
+      ${s.status === 'error' ? `<div class="net-error">${esc(s.error)}</div>` : s.status === 'connecting' ? '<div class="pop-sub">Connecting…</div>' : ''}
+      <ul class="net-list">${who}</ul>
+      <div class="pop-sub">${s.started ? 'Started: no one else can join.' : iHost ? 'Start when everyone is in. No one can join after.' : 'Waiting for the host to start.'}</div>
+      ${iHost && !s.started ? '<button id="net-start" class="pop-item" type="button"><span class="pop-name">Start</span></button>' : ''}
+      ${iHost && s.status === 'in' ? `<div class="pop-sub">Race from where you are to:</div>
+        <div class="net-row"><select id="race-to">${RACE_FINISHES.map(([k, n]) => `<option value="${k}">${esc(n)}</option>`).join('')}</select><button id="race-go" class="tool-btn" type="button">Start race</button></div>` : ''}
+      <button id="net-leave" class="pop-item" type="button"><span class="pop-name">Leave room</span></button>`;
+    document.getElementById('net-start')?.addEventListener('click', () => net.start());
+    document.getElementById('race-go')?.addEventListener('click', () => { races.start(document.getElementById('race-to').value); closePopovers(); });
+    document.getElementById('net-leave').onclick = () => net.leave();
+  }
+  showRoom(net.state);
+
+  // Cheat codes (Space + Tab, cheats.js) and the SUPERJUMP cheat's landing: a crater, dust and chunks thrown out, the
+  // view shaken, a thud and the pad's rumble, and the town's walkers nearby knocked flat (neel_design_superjump.txt)
+  const craters = createCraters(scene);
+  const cheats = createCheats({ cm: controllerManager, notice: (t, secs) => showNotice(t, secs), blocked: mapOpen, keysHeldElsewhere: mapOpen });
+  const GROUND_BITS = { look: 'stone', hex: 0x6f665a };
+  controllerManager.onSuperLand = (x, y, z, speed) => {
+    const k = Math.min(1, (speed - 15) / 15);
+    craters.add(x, y, z, speed);
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2 + Math.random() * 0.4;
+      wallDebris.smash(x, y - 0.3, z, Math.cos(a), Math.sin(a), 0.5 + k * 0.5, GROUND_BITS);
+    }
+    controllerManager.jolt = Math.max(controllerManager.jolt || 0, 0.6 + k * 0.4);
+    audioSystem?.cue('thud', { x, y, z }, 1);
+    rumble(0, 1, 0.8, 0.45);
+    // walkers within about 7 m thrown outward from where it landed
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4, ox = Math.cos(a), oz = Math.sin(a);
+      trafficSystem.knockBy?.(x + ox * 3.5, y, z + oz * 3.5, 4, ox * (6 + k * 6), oz * (6 + k * 6));
+    }
+  };
   // golf on the courses: from a tee on foot, Play golf (golf-play.js)
   const golf = new GolfPlay({ scene, cm: controllerManager, cameraSystem, notice: (t, secs) => showNotice(t, secs),
     soundOn: () => audioSystem.enabled, onChange: () => { getInWords = getInNow(); renderControlHints(controllerManager.activeMode); touchControls.setGetOutWords(getInWords || 'Get in'); } });
@@ -3485,6 +3571,7 @@ async function initApp() {
     knockdowns.update(dt);
     wireSparks.update(dt);
     wallDebris.update(dt);
+    craters.update(dt);
     looseCargo.update(dt);
     flyingTrees.update(dt);
     clearWrecks(dt);
@@ -3515,6 +3602,7 @@ async function initApp() {
       controllerManager.swings.update(dt, swingFoci, swingCreak);
     }
     controllerManager.update(dt, elapsed, cameraSystem.initialized ? cameraSystem.currentPos : null);
+    netFrame(dt);
     {
       const cm = controllerManager, look = cm.carLook;
       const mode = cm.activeMode, inCar = mode === 'car' && !cm.entities.car.bike;
@@ -4026,7 +4114,7 @@ async function initApp() {
     // What this run made that no part keeps goes with it: the map and the camera system are made afresh by the next.
     // (the sound too: the next run makes its own, and this one's left playing would layer under it, frozen, a voice
     // more each run, until the browser runs out and the sound cuts out)
-    dispose() { stopFilling?.(); audioSystem.dispose(); golf.dispose(); fishing.dispose(); groundShade.group.removeFromParent(); groundShade.dispose(); split.second?.dispose(); split.view?.dispose(); document.body.classList.remove('split');
+    dispose() { stopFilling?.(); net.dispose(); remotePlayers.dispose(); cheats.dispose(); craters.dispose(); races.dispose(); audioSystem.dispose(); golf.dispose(); fishing.dispose(); groundShade.group.removeFromParent(); groundShade.dispose(); split.second?.dispose(); split.view?.dispose(); document.body.classList.remove('split');
       cameraSystem.release(); mapSystem.release(); renderPipeline.dispose(); colorGrade.dispose(); ssrPass?.dispose(); aoPass?.dispose(); scenePass.dispose(); } });
   container.appendChild(renderer.domElement);
 }

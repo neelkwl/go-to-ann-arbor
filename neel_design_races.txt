@@ -1,0 +1,22 @@
+1. Races happen inside a room. You need to be in a room with your friends first (see neel_design.txt).
+2. Only the host can start a race. In the Together panel the host picks a finish line from a list of places
+(Michigan Stadium, the Diag, Main Street, Kerrytown, Gallup Park, Crisler Center, the Amtrak station, the Arb)
+and presses Start race.
+3. The start line is wherever the host is standing when they press it.
+4. The server tells everyone in the room about the race. Every player is put in their car and moved to the
+start line, lined up two by two behind the host so nobody spawns inside someone else.
+5. There is a 3, 2, 1, GO countdown. Nobody can move until GO. This is done so the race is fair
+even if someone's game is a bit slow.
+6. The server keeps the clock, not the players. It writes down when GO happened and when each player finished.
+This is done so nobody can cheat their time and everyone's time is measured the same way.
+7. The finish line is a tall yellow beam of light you can see from far away. The map and the minimap
+also show the route to it, the same way the GPS waypoint does.
+8. While racing, the top of the screen shows where you are racing to, how far it is, and your time.
+9. When you get within 25 metres of the finish, your game tells the server you finished.
+The server works out your time and your place and sends the results to everyone.
+10. Everyone sees the results list as people come in: 1st, 2nd, 3rd and their times.
+11. You can take any route you want. Shortcuts through parks and parking lots are allowed.
+Cheats like FLYCAR are allowed too, so it is up to the host if that counts.
+12. The host can start a new race any time. Starting a new one ends the old one.
+13. The race messages are small JSON messages and only happen a few times per race,
+so they cost nothing next to the 10 position updates a second.

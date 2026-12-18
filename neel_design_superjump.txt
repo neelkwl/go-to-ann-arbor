@@ -1,0 +1,23 @@
+1. SUPERJUMP is a cheat code, like the ones in GTA V. To type a cheat you hold Space and press Tab.
+A small box opens in the middle of the screen.
+2. While the box is open the game ignores your keys, so typing doesn't move you around.
+Esc or Tab closes it. Tab normally jumps around the page in a browser, so the game blocks that.
+3. You type SUPERJUMP and press Enter. Small or capital letters both work.
+A message says "Super jump ON". Typing it again turns it off. A wrong code just says "Unknown code".
+4. Cheats are kept in one small list in cheats.js, so adding a new cheat later is one line.
+5. Super jump only works on foot. A normal jump goes about 1 metre up. A super jump goes about 21 metres up,
+which is higher than most houses. You still steer in the air the same way.
+6. When you land from a super jump hard enough, a crater is made where you land.
+It is a dark burnt hole with cracks going out of it and a broken rim of dirt around it.
+The bigger the fall, the bigger the crater, up to about 5 metres across.
+7. The crater is drawn on top of the ground the same way potholes are drawn. The real ground is not dug out.
+This is done because changing the ground's shape is a lot slower and harder.
+8. Craters go away after 30 seconds and there can only be 10 at once. The oldest one goes first.
+All craters are one mesh, so 10 craters still cost the same as one.
+9. Landing also throws dirt and rocks out in a circle, shakes the camera, plays a thud,
+and rumbles the controller if you have one.
+10. People walking nearby get knocked over and thrown away from where you landed.
+11. You don't get hurt from landing. You land and keep going.
+12. Landing in the river makes a splash, not a crater.
+13. In multiplayer your friends see you jump high, because your position is already sent.
+The crater only shows on your own screen for now.

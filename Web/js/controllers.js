@@ -365,6 +365,13 @@ const HUMP_LAUNCH = 11;
 const ISLAND_LAUNCH = 8;
 // (and on a roof they came down on: personFloor)
 const personGround = (controllers, x, z) => controllers.personFloor(x, z);
+// The SUPERJUMP cheat (cheats.js): the jump's take-off speed, about 21 m up under the on-foot 14.5 m/s² (the ordinary
+// jump's 5.2 m/s is about 0.9 m), and how hard it must come down to leave a crater (craters.js, main.js onSuperLand)
+const SUPER_JUMP_SPEED = 25;
+const SUPER_LAND_SPEED = 15;
+// The FLYCAR cheat (cheats.js, flyCarStep): m/s flat out (about 120 mph) and backing up, m/s² of pick-up, m/s up or
+// down, rad/s of turn, and the highest it goes (m)
+const FLYCAR = { top: 54, back: 12, accel: 16, climb: 12, turn: 1.4, ceiling: 400 };
 // (head-on, m/s: about 17 mph; glancing off something, mostly along it, never throws)
 const RIDER_THROW_SPEED = 7.5;
 // a motorbike that hits a wall or a car this hard (m/s closing, about 16 mph) throws its rider off
@@ -756,6 +763,8 @@ class ThirdPersonControllerManager {
       this.updateRipples(this.entities.kayak, 0);
     }
     const car = this.entities.car;
+    // a flying car left in the air (FLYCAR): it falls, as a car left mid-jump does (coastEmpty)
+    if (mode !== 'car' && car?.flying) { car.flying = false; car.coasting = true; }
     // a car left with a bike's ways by an earlier swap loses them
     if (car?.bike && this.carLook && !MOTO_SPECS[this.carLook.kind]) { car.riderMesh?.removeFromParent(); delete car.bike; delete car.quiet; delete car.riderMesh; delete car.riderPose; }
     if (mode !== 'car' && car?.carState) car.carState.value.x = car.carState.value.w = 0;
@@ -3358,7 +3367,16 @@ class ThirdPersonControllerManager {
     if (this.activeMode === 'car') {
       this._motoThrow = 0;
       const c = this.entities.car, px = c.position.x, pz = c.position.z, py = c.position.y;
-      this.updateCar(dt, elapsed);
+      // the FLYCAR cheat (cheats.js): Space lifts the car off, and it flies until it's set down again (flyCarStep)
+      if (!this.flyCar || c.train || c.tumble || c.bike) c.flying = false;
+      else if (!c.flying && (+this.keys.up || 0) > 0.5) {
+        c.flying = true;
+        c.vy = Math.max(c.vy || 0, 2);
+        if (!c.airborne) { c.airPitch = c.groundPitch || 0; c.airRoll = c.groundRoll || 0; }
+        log('[flycar] took off');
+      }
+      if (c.flying) this.flyCarStep(c, dt);
+      else this.updateCar(dt, elapsed);
       this.pools?.trap(c, px, py, pz, dt);
       if (this._motoThrow) this.throwMotoRider(this._motoThrow);
     } else if (this.activeMode === 'cyclist') {
@@ -4056,6 +4074,7 @@ class ThirdPersonControllerManager {
     // a jump or a fall into the river goes under first, then bobs up; wading in, they push off once it's chest deep
     if (level != null && deep > (swimming ? 1.05 : 1.3) && (swimming || p.position.y <= level - 1.0 + 0.05)) {
       if (!swimming) { p.swimming = true; log('[swim] the player is swimming'); }
+      p.superJumping = false; // (a super jump into the river makes a splash, not a crater)
       const rest = level - 1.0;
       p.verticalVel = p.position.y < rest ? Math.min(p.verticalVel * Math.exp(-dt * 5) + 9 * dt, 3)
         : p.verticalVel * Math.exp(-dt * 6) - (p.position.y - rest) * 20 * dt;
@@ -4076,7 +4095,9 @@ class ThirdPersonControllerManager {
       p.position.y += (groundY - p.position.y) * (1 - Math.exp(-dt * 18));
       if (Math.abs(groundY - p.position.y) < 1e-3) p.position.y = groundY;
       if (p.jumpPrep === 0) {
-        p.verticalVel = 5.2;
+        // (the SUPERJUMP cheat, cheats.js: about 21 m up rather than 0.9, and a crater where it lands: onSuperLand)
+        p.verticalVel = this.superJump ? SUPER_JUMP_SPEED : 5.2;
+        p.superJumping = !!this.superJump;
         p.jumping = true;
       }
     }
@@ -4088,9 +4109,17 @@ class ThirdPersonControllerManager {
       p.verticalVel -= 14.5 * dt;
       p.position.y += p.verticalVel * dt;
       if (p.position.y <= groundY) {
+        const impact = -p.verticalVel;
         p.position.y = groundY;
         p.verticalVel = 0;
         p.jumping = false;
+        if (p.superJumping) {
+          p.superJumping = false;
+          if (impact > SUPER_LAND_SPEED) {
+            log(`[superjump] landed at ${impact.toFixed(1)} m/s`);
+            this.onSuperLand?.(p.position.x, groundY, p.position.z, impact);
+          }
+        }
       }
     } else if (!(p.jumpPrep > 0)) {
       // Stepping up or down ordinary 0.22 m curbs stays grounded so the IK footsteps carry the body smoothly
@@ -4603,6 +4632,47 @@ class ThirdPersonControllerManager {
     const t = this.truckRigs;
     return !!t?.rampTop && (t.rampTop(x, z, y, 0.9) > -Infinity || t.rampTop(x + sin * 2.1, z + cos * 2.1, y, 0.9) > -Infinity
       || t.rampTop(x - sin * 2.1, z - cos * 2.1, y, 0.9) > -Infinity);
+  }
+
+  // The FLYCAR cheat's flying, in place of the car's own driving (updateCar) while it's in the air: forward and back
+  // speed it up and slow it down, left and right turn it, Space climbs and Q or C sinks; let go and it hovers. It leans
+  // into its turns and points its nose along its climb (the airborne attitude the mesh is posed from); buildings still
+  // stop it. Down on the ground (or a roof) with nothing lifting it, it's a car again, going as fast as it flew.
+  flyCarStep(c, dt) {
+    if (dt <= 0) return;
+    const fwd = this.keys.forward ? +this.keys.forward : this.keys.backward ? -this.keys.backward : 0;
+    const yaw = this.keys.left ? +this.keys.left : this.keys.right ? -this.keys.right : 0;
+    const lift = this.keys.up ? +this.keys.up : this.keys.down ? -this.keys.down : 0;
+    if (fwd) c.speed = Math.max(-FLYCAR.back, Math.min(FLYCAR.top, c.speed + fwd * FLYCAR.accel * dt));
+    else c.speed *= Math.exp(-dt * 0.6);
+    c.vy += ((lift * FLYCAR.climb) - c.vy) * Math.min(1, dt * 3);
+    c.heading += yaw * FLYCAR.turn * dt;
+    c.vx = c.vz = 0;
+    c.angularVel = 0;
+    const sn = Math.sin(c.heading), cs = Math.cos(c.heading), lastY = c.position.y;
+    c.position.x += sn * c.speed * dt;
+    c.position.z += cs * c.speed * dt;
+    c.position.y = Math.min(FLYCAR.ceiling, c.position.y + c.vy * dt);
+    const hitSpeed = c.speed;
+    this.resolveHorizontalCollision(c.position, 2.2, c, c);
+    if (Math.abs(hitSpeed) > 8 && Math.abs(c.speed) < Math.abs(hitSpeed) * 0.6) rumble(0, 0.6, 0.4, 0.2);
+    const floor = Math.max(this.getGroundHeight(c.position.x, c.position.z, 'car'), this.carRoof(c, c.position.x, c.position.z, lastY, true));
+    if (c.position.y <= floor) {
+      c.position.y = floor;
+      if (lift <= 0) {
+        // set down: driving again, at the speed it flew
+        c.flying = false;
+        c.airborne = false;
+        c.vy = 0;
+        log(`[flycar] landed at ${Math.round(Math.abs(c.speed) * 2.237)} mph`);
+        return;
+      }
+      c.vy = Math.max(0, c.vy);
+    }
+    c.airborne = true;
+    c.flightTime = 0;
+    c.airPitch += (Math.atan2(c.vy, Math.max(8, Math.abs(c.speed))) * 0.8 - c.airPitch) * Math.min(1, dt * 3);
+    c.airRoll += (yaw * Math.min(1, Math.abs(c.speed) / 15) * 0.35 - c.airRoll) * Math.min(1, dt * 3);
   }
 
   carVertical(c, dt, prevX, prevZ) {

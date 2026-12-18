@@ -1,0 +1,10 @@
+{
+  "name": "go-to-ann-arbor-rooms",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node dev-server.mjs",
+    "test": "node test-room.mjs",
+    "host": "node host.mjs"
+  }
+}

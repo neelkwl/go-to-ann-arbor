@@ -1829,3 +1829,57 @@ body.hud-minimized .hud-bottom-left:has(#wanted-stars.show) > :not(#wanted-stars
 }
 .notice.citation::first-line { font-weight: 700; font-size: 12px; letter-spacing: 0.1em; }
 @media (max-width: 700px) { .notice.citation { font-size: 13px; padding: 10px 16px; } }
+
+/* ------------------------------------------------------------------------------------------------------------------
+   Play together: the room panel (main.js showRoom) and the names over other players (net-players.js)
+   ------------------------------------------------------------------------------------------------------------------ */
+#together-body { display: flex; flex-direction: column; gap: 6px; padding: 2px 4px 4px; }
+.net-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); }
+.net-row input {
+  flex: 1; min-width: 0; padding: 7px 9px; font: inherit; font-size: 13px; color: var(--text);
+  background: rgba(255, 255, 255, 0.06); border: 1px solid var(--glass-border); border-radius: 8px;
+}
+#net-code { text-transform: uppercase; letter-spacing: 0.12em; }
+.net-code { font-size: 13px; color: var(--text-2); }
+.net-code b { font-size: 18px; letter-spacing: 0.14em; color: var(--text); }
+.net-error { font-size: 12.5px; color: #ff8a7a; }
+.net-list { margin: 0; padding-left: 18px; font-size: 13px; color: var(--text); }
+.net-tags { position: fixed; inset: 0; pointer-events: none; z-index: 5; }
+.net-tag {
+  position: absolute; left: 0; top: 0; padding: 2px 7px; border-radius: 6px; white-space: nowrap;
+  font: 600 12px system-ui, sans-serif; color: #fff; background: rgba(0, 39, 76, 0.78); will-change: transform;
+}
+.net-tag[hidden] { display: none; }
+
+/* Cheat codes (cheats.js): the box Space + Tab opens, in the middle of the screen */
+.cheat-box {
+  position: fixed; left: 50%; top: 42%; transform: translate(-50%, -50%); z-index: 50; width: min(360px, calc(100vw - 32px));
+  padding: 14px 16px 16px; border-radius: 12px; color: var(--text);
+  background: var(--grain), var(--glass-strong); border: 1px solid var(--glass-border);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45); -webkit-backdrop-filter: blur(26px); backdrop-filter: blur(26px);
+}
+.cheat-box[hidden] { display: none; }
+.cheat-title { font: 600 12px system-ui, sans-serif; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-2); margin-bottom: 8px; }
+.cheat-input {
+  width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.06); color: var(--text); font: 600 18px ui-monospace, monospace; letter-spacing: 0.12em; text-transform: uppercase;
+}
+.cheat-input:focus { outline: 2px solid #ffcb05; outline-offset: 1px; }
+
+/* Races (races.js): the countdown, where to and how far, and the results as they come in, at the top middle */
+.race-hud { position: fixed; top: calc(env(safe-area-inset-top, 0px) + 72px); left: 50%; transform: translateX(-50%); z-index: 40;
+  display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none; text-align: center; }
+.race-hud[hidden] { display: none; }
+.race-count { font: 800 64px/1 system-ui, sans-serif; color: #ffcb05; text-shadow: 0 4px 18px rgba(0, 0, 0, 0.6); min-height: 0; }
+.race-count:empty { display: none; }
+.race-count.pop { animation: race-pop 0.35s ease-out; }
+@keyframes race-pop { from { transform: scale(1.6); opacity: 0.2; } to { transform: scale(1); opacity: 1; } }
+.race-line { padding: 7px 14px; border-radius: 10px; background: rgba(0, 39, 76, 0.85); color: #fff;
+  font: 600 15px system-ui, sans-serif; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.race-results { margin: 0; padding: 6px 12px 6px 30px; border-radius: 10px; background: rgba(12, 16, 22, 0.78); color: #fff;
+  font: 500 14px system-ui, sans-serif; font-variant-numeric: tabular-nums; text-align: left; min-width: 180px; }
+.race-results:empty { display: none; }
+.race-results li span { float: right; margin-left: 16px; color: rgba(255, 255, 255, 0.75); }
+.race-results li.me { color: #ffcb05; }
+.net-row select { flex: 1; min-width: 0; padding: 7px 8px; font: inherit; font-size: 13px; color: var(--text);
+  background: rgba(255, 255, 255, 0.06); border: 1px solid var(--glass-border); border-radius: 8px; }

@@ -18,4 +18,7 @@ This removes the free-and-move movement and helps the player look like they are 
 broadcasts it. Each client then just uses the hashmap of vehicle-number-> VEHICLE, reusues its game infrastrucuture and now that other
 player is seen flying the vehicle.
 12. The postions of other players should be rendered they way we render current NPCs. 
-13. Use cloud-flair where needed. 
+13. Use cloud-flair to host the game on thier servres and now a player just downloads the game through a link.
+14. The small-server to allow multiplayer is hosted on cloud-flair computers
+15. Friends connect to that small-server to join the same room
+

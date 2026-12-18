@@ -14,6 +14,30 @@
 
 It's a web page with no build step: serve `Web/` with any static web server and open it in a browser. The AI inside it, and anything it does with other apps or your Mac, goes through Lamp, so a browser shows it without them.
 
+## Play together online
+
+Friends explore the city together: one hosts a room, the others join with its code, and everyone sees each other walk, drive, cycle, fly and paddle. Each game runs in its player's own browser; a small room server passes positions between players.
+
+**Put it online (free, once).** Cloudflare hosts the game and the rooms at one link, with no computer of yours left on. You need [Node.js](https://nodejs.org) and a free [Cloudflare account](https://dash.cloudflare.com/sign-up).
+
+```bash
+cd server/cloudflare
+npx wrangler login     # once: approve in the browser
+npx wrangler deploy    # prints your link, e.g. https://go-to-ann-arbor-rooms.<you>.workers.dev
+```
+
+Run `npx wrangler deploy` again after changing the game to update it.
+
+**Play.** Open the link, choose **Together → Host a room** and send your friends the code. They open the same link, choose **Together**, type the code and **Join**. When everyone is in, the host chooses **Start**; no one can join after that.
+
+**Race.** In **Together** the host picks a finish (Michigan Stadium, the Diag, Kerrytown…) and chooses **Start race**: everyone is lined up in their car where the host is, counted down 3, 2, 1, and let go. A maize beam and the map's route lead to the finish, and the room's server keeps the times.
+
+**Cheat codes.** Hold Space and press Tab, type a code and press Enter: `SUPERJUMP` (on foot: a 20 m jump that leaves a crater) and `FLYCAR` (in a car: Space takes off, Q or C comes down). Type it again to turn it off.
+
+**Try it on one computer.** `node server/dev-server.mjs` serves the game and its rooms at http://localhost:8000; open it in two tabs. `node server/test-room.mjs` checks the rooms with fake players.
+
+**Host from your own computer instead.** `cd server && npm run host` runs the room server with a free [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/) (needs [cloudflared](https://github.com/cloudflare/cloudflared), no account) and prints a link to share. It works only while that computer is on, and the link changes each time.
+
 ## Credits
 
 - Based on [Slop New York](https://github.com/mrdoob/slop-newyork) by Mr.doob, MIT, at commit `13dd142b480b` (license: `LICENSE-slop-newyork`)

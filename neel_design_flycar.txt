@@ -1,0 +1,20 @@
+1. FLYCAR is a cheat code. You type it in the same cheat box as SUPERJUMP (hold Space, press Tab).
+Typing it again turns it off.
+2. It only works in a car. Walking, the bike, the kayak and the helicopter are not affected.
+3. While FLYCAR is on, pressing Space in the car lifts it off the ground. Normally Space is the handbrake,
+so with the cheat on, Space means "go up" instead.
+4. In the air, W and S speed up and slow down, A and D turn, Space goes up and Q or C goes down.
+If you let go of everything the car just hovers where it is. This is done so that you can stop and look around
+without falling out of the sky.
+5. The car flies faster than it drives, up to about 120 mph. It can go up to 400 metres high.
+6. The car tilts while it flies. The nose points up when you climb and down when you dive,
+and it leans into turns like the helicopter does. This is done so it looks like it is actually flying and not sliding.
+7. To land, hold Q or C until the wheels touch the ground. The car then goes back to normal driving
+and keeps the speed it had.
+8. You can land on roofs too, the same way the helicopter can.
+9. Buildings still block the car. You can't fly through walls, you have to go over them.
+10. If you turn FLYCAR off in the air, the car falls like it does after a jump. Same if you jump out of it.
+11. Other players in the room see you flying, because your car's position and tilt are already sent 10 times
+a second. Nothing new has to be sent for this.
+12. The car's own physics is not used while it flies. The flying is its own small step in controllers.js
+(flyCarStep), and the normal car code takes over again once it lands.

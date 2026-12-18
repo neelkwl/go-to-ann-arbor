@@ -1,0 +1,18 @@
+# The game and its rooms at one address on Cloudflare: the game's files from Web/, the rooms in worker.js.
+#   npx wrangler login     (once)
+#   npx wrangler deploy
+name = "go-to-ann-arbor-rooms"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[assets]
+directory = "../../Web"
+binding = "ASSETS"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "RoomObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomObject"]
