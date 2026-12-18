@@ -8,11 +8,12 @@
 // The player can take one over (F within reach, from the bank, the shallows or their own boat alongside): its
 // kayaker or tuber climbs out, and is off the river while the player has their boat.
 import * as THREE from 'three/webgpu';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { fleetVests, kayakGeometry, paddleGeometry, PADDLE_AT } from './touring-kayak.js';
+import { floatRing, TUBE_SEAT } from './river-tube.js';
 import { riverFlow, riverDepth, waterLevel } from './terrain.js';
 import { chuteNear, CASCADE_ENTRY } from './cascades.js';
 import { pierPush } from './river.js';
-import { PersonCrowd, PersonRig } from './pedestrians.js';
+import { PersonCrowd, PersonRig, PERSON_BONES } from './pedestrians.js';
 import { cityUniforms } from './tsl-materials.js';
 import { onSeason } from './seasons.js';
 
@@ -23,7 +24,7 @@ const DRAWN = 320, POSED = 140; // drawn within this far of the view, their peop
 // every few frames out to DRAWN, so no boat goes by empty)
 const GAP = 2.8; // how far behind whoever is ahead one keeps where the chutes squeeze everyone into the middle
 // out on the water only by day: from dusk (the town's windows lit, tsl-materials.js uInteriorGlow) they're off it.
-// Each one goes, or comes back, only while out of sight of both views, so none vanishes in front of the player
+// Each one goes, or comes back, only while out of sight of the view, so none vanishes in front of the player
 const NIGHT_GLOW = 0.8, OUT_OF_SIGHT = 120;
 const SHOVE = 2.2; // how far off its lane a bumped boat can be knocked, easing back after
 
@@ -110,47 +111,6 @@ function traceWay() {
   return pts;
 }
 
-// A kayak's hull and deck, shaped like the player's (controllers.js), and its cockpit
-function kayakGeometry() {
-  const L = 1.85, B = 0.36;
-  const shape = (geo, height) => {
-    const pos = geo.attributes.position;
-    for (let i = 0; i < pos.count; i++) {
-      const t = Math.min(1, Math.abs(pos.getZ(i)));
-      pos.setXYZ(i, pos.getX(i) * B * (1 - 0.55 * t * t), pos.getY(i) * height * (1 - 0.25 * t * t) + 0.1 + 0.09 * t ** 3, pos.getZ(i) * L);
-    }
-    geo.computeVertexNormals();
-    return geo;
-  };
-  const hull = mergeGeometries([
-    shape(new THREE.SphereGeometry(1, 20, 6, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), 0.2),
-    shape(new THREE.SphereGeometry(1, 20, 4, 0, Math.PI * 2, 0, Math.PI / 2), 0.12)
-  ]);
-  const cockpit = mergeGeometries([
-    new THREE.CircleGeometry(1, 18).rotateX(-Math.PI / 2).scale(0.23, 1, 0.37).translate(0, 0.232, -0.12),
-    new THREE.TorusGeometry(1, 0.08, 5, 18).rotateX(Math.PI / 2).scale(0.24, 0.3, 0.38).translate(0, 0.236, -0.12)
-  ]);
-  return { hull, cockpit };
-}
-
-// A paddle: a dark shaft with a coloured blade at each end, across the paddler's lap (+X along the shaft)
-function paddleGeometry() {
-  const coloured = (geo, hex) => {
-    geo = geo.index ? geo.toNonIndexed() : geo;
-    const c = new THREE.Color(hex), n = geo.attributes.position.count, a = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) a.set([c.r, c.g, c.b], i * 3);
-    geo.setAttribute('color', new THREE.BufferAttribute(a, 3));
-    for (const k of Object.keys(geo.attributes)) if (!['position', 'normal', 'color'].includes(k)) geo.deleteAttribute(k);
-    return geo;
-  };
-  const blade = () => new THREE.BoxGeometry(0.44, 0.006, 0.16);
-  return mergeGeometries([
-    coloured(new THREE.CylinderGeometry(0.016, 0.016, 2.1, 6).rotateZ(Math.PI / 2), 0x2a2d33),
-    coloured(blade().translate(0.82, 0, 0).rotateX(Math.PI / 2), 0xf2f2f2),
-    coloured(blade().translate(-0.82, 0, 0).rotateX(Math.PI / 2), 0xf2f2f2)
-  ]);
-}
-
 function buildRiverPeople(group) {
   const way = traceWay();
   const length = way.length ? way.at(-1).s : 0;
@@ -160,11 +120,11 @@ function buildRiverPeople(group) {
   const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
 
   const { hull, cockpit } = kayakGeometry();
-  const hulls = new THREE.InstancedMesh(hull, new THREE.MeshStandardNodeMaterial({ roughness: 0.4 }), KAYAKS);
-  const cockpits = new THREE.InstancedMesh(cockpit, new THREE.MeshStandardNodeMaterial({ color: 0x15171a, roughness: 0.75 }), KAYAKS);
+  const hulls = new THREE.InstancedMesh(hull, new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: .325 }), KAYAKS);
+  const cockpits = new THREE.InstancedMesh(cockpit, new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: .63, side: THREE.DoubleSide }), KAYAKS);
   const paddles = new THREE.InstancedMesh(paddleGeometry(), new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: 0.45 }), KAYAKS);
-  const tubes = new THREE.InstancedMesh(new THREE.TorusGeometry(0.5, 0.19, 8, 22).rotateX(Math.PI / 2).translate(0, 0.07, 0),
-    new THREE.MeshStandardNodeMaterial({ roughness: 0.55 }), TUBES);
+  const tubes = new THREE.InstancedMesh(floatRing(false),
+    new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: .43 }), TUBES);
   hulls.name = 'RiverKayaks'; tubes.name = 'RiverTubes';
   const meshes = [hulls, cockpits, paddles, tubes];
   for (const m of meshes) {
@@ -174,6 +134,7 @@ function buildRiverPeople(group) {
     m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     group.add(m);
   }
+  const vests = fleetVests(group, hulls.name, KAYAKS, PERSON_BONES.CHEST);
   const crowd = new PersonCrowd(KAYAKS + TUBES);
   crowd.meshes.forEach((m) => group.add(m));
 
@@ -202,8 +163,7 @@ function buildRiverPeople(group) {
 
   const m = new THREE.Matrix4(), local = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
   const one = new THREE.Vector3(1, 1, 1), none = new THREE.Matrix4().makeScale(0, 0, 0), held = new THREE.Matrix4();
-  const PADDLE_AT = new THREE.Vector3(0, 0.58, 0.16), KAYAK_SEAT = new THREE.Vector3(0, 0.02, -0.14);
-  const TUBE_SEAT = new THREE.Vector3(0, 0.02, -0.18);
+  const KAYAK_SEAT = new THREE.Vector3(0, 0.02, -0.14);
   let time = 0;
 
   // where along the way `p` is, into p.x, p.z (its lane across it) and its heading
@@ -236,13 +196,12 @@ function buildRiverPeople(group) {
   // tubes late May to early September (the liveries' tubing season), none in the cold months
   let kayakSeason = true, tubeSeason = true;
   onSeason((d) => { kayakSeason = d >= 105 && d <= 290; tubeSeason = d >= 140 && d <= 250; });
-  // `focus2`: the second player's view in split screen, near which they're drawn and posed too
-  function update(dt, elapsed, focus, focus2 = null) {
+  function update(dt, elapsed, focus) {
     if (dt <= 0) return;
     time = elapsed;
     frame++;
-    crowd.begin();
-    const away = (x, z) => focus2 ? Math.min(Math.hypot(x - focus.x, z - focus.z), Math.hypot(x - focus2.x, z - focus2.z)) : Math.hypot(x - focus.x, z - focus.z);
+    crowd.begin(); vests.begin();
+    const away = (x, z) => Math.hypot(x - focus.x, z - focus.z);
     const end = Math.min(length, RUN) - 4;
     let kayaksShown = 0, tubesShown = 0;
     const glow = cityUniforms.uInteriorGlow.value, day = glow < NIGHT_GLOW;
@@ -313,22 +272,23 @@ function buildRiverPeople(group) {
       } else {
         tubes.setMatrixAt(p.slot, m);
         // leaning back, hands on the tube, now and then trailing one in the water
-        const trail = Math.max(0, Math.sin(time * 0.3 + p.phase)) * 0.12;
-        p.hands[0].set(0.48, 0.24 - trail, -0.12);
-        p.hands[1].set(-0.48, 0.24, -0.12);
+        const trail = Math.max(0, Math.sin(time * .3 + p.phase));
+        p.hands[0].set(.48 + trail * .25, .27 - trail * trail * .23, -.15);
+        p.hands[1].set(-.48, .27, -.15);
         p.twist = 0.15 * Math.sin(time * 0.4 + p.phase);
       }
       // (posed every frame near, every fourth farther off)
       if (far < POSED || frame - p.posedAt >= 4) {
         p.root.updateMatrix();
-        p.rig.paddle(p.root, p.kayak ? KAYAK_SEAT : TUBE_SEAT, p.hands, p.twist);
+        p.rig.paddle(p.root, p.kayak ? KAYAK_SEAT : TUBE_SEAT, p.hands, p.twist, false, p.kayak, !p.kayak);
         p.posedAt = frame;
       }
       crowd.add(p.rig, far);
+      if (p.kayak) vests.add(p.rig);
     }
-    crowd.end();
-    bumpEachOther(focus, focus2);
-    // a mesh with none of its boats near either view isn't drawn at all
+    crowd.end(); vests.end();
+    bumpEachOther(focus);
+    // a mesh with none of its boats near the view isn't drawn at all
     hulls.visible = cockpits.visible = paddles.visible = kayaksShown > 0;
     tubes.visible = tubesShown > 0;
     for (const mesh of meshes) mesh.instanceMatrix.needsUpdate = true;
@@ -344,10 +304,10 @@ function buildRiverPeople(group) {
     p.x = x; p.z = z; p.ox = ox; p.oz = oz;
     return true;
   }
-  // the boats near either view bumping one another: each takes half of it
+  // the boats near the view bumping one another: each takes half of it
   const dir = [0, 0];
-  function bumpEachOther(focus, focus2) {
-    const close = (p) => Math.hypot(p.x - focus.x, p.z - focus.z) < POSED || (focus2 && Math.hypot(p.x - focus2.x, p.z - focus2.z) < POSED);
+  function bumpEachOther(focus) {
+    const close = (p) => Math.hypot(p.x - focus.x, p.z - focus.z) < POSED;
     for (let i = 0; i < people.length; i++) {
       const a = people[i];
       if (!a.out || a.heading === null || !close(a)) continue;
@@ -382,15 +342,20 @@ function buildRiverPeople(group) {
   }
 
   // a kayak or a tube within `reach` of (x, z), measured to its hull (a tube's rim), or null
-  function nearest(x, z, reach) {
+  function nearest(x, z, reach, kind, out) {
     let best = null;
     for (let i = 0; i < people.length; i++) {
       const p = people[i];
       if (!p.out || p.taken || p.heading === null || Math.abs(p.x - x) > reach + 3 || Math.abs(p.z - z) > reach + 3) continue;
+      const boat = p.kayak ? 'kayak' : 'tube';
+      if (kind && boat !== kind) continue;
       const sx = Math.sin(p.heading), sz = Math.cos(p.heading), dx = x - p.x, dz = z - p.z;
       const along = p.kayak ? Math.max(-1.6, Math.min(1.6, dx * sx + dz * sz)) : 0;
       const d = Math.max(0, Math.hypot(dx - sx * along, dz - sz * along) - (p.kayak ? 0.3 : 0.65));
-      if (d < reach && (!best || d < best.d)) best = { i, kind: p.kayak ? 'kayak' : 'tube', x: p.x, z: p.z, d };
+      if (d < reach && (!best || d < best.d)) {
+        best ??= out ?? {};
+        best.i = i; best.kind = boat; best.x = p.x; best.z = p.z; best.d = d;
+      }
     }
     return best;
   }

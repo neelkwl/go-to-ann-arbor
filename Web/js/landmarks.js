@@ -1,14 +1,16 @@
 import * as THREE from 'three/webgpu';
+import { buildPosts } from './sports-posts.js';
+import { stadiumSeating } from './stadium-seating.js';
 import { stadiumGround, groundHeight } from './terrain.js';
 import { GEO } from './city-geodata.js';
 import { buildCampusLandmarks, builder, landmarkGlass } from './campus-landmarks.js';
 import { buildMoreLandmarks } from './more-landmarks.js';
-import { buildDiagM } from './diag-m.js';
 import { buildGraffitiAlley } from './graffiti-alley.js';
+import { buildTheaterMarquees } from './theater-marquees.js';
 import { REAL_BUILDINGS } from './building-geodata.js';
-import { STADIUM, N, radiiAt, bowlSurface, wallTopAt, FIELD_Y, WALL_TOP, SEAT_TOP, RIM_Y, WALL_Y, AISLE_IN, CONCOURSE } from './stadium-shape.js';
+import { STADIUM, STADIUM_ROWS as ROWS, AISLE_EVERY, RIM_STEPS, RIM_RISE, N, radiiAt, bowlSurface, wallTopAt, FIELD_Y, WALL_TOP, SEAT_TOP, RIM_Y, WALL_Y, AISLE_IN, CONCOURSE } from './stadium-shape.js';
 import { mergeStatic, splitByCell } from './merge-static.js';
-import { TIER, phoneCanvas } from './device-tier.js';
+import { TIER, phoneCanvas, uploadOnce } from './device-tier.js';
 
 // Ann Arbor's landmarks are the city's own surveyed buildings (Burton Tower, Hill Auditorium, the Union...), drawn by
 // buildings.js. What the survey can't give is Michigan Stadium, "the Big House": a bowl dug into the ground, its stands
@@ -23,11 +25,10 @@ let bryantParkLawn = null; // (New York's Bryant Park; Ann Arbor has none)
 function buildBigHouse(group, colliders) {
   const { cx, cz } = STADIUM;
   const G = stadiumGround();
-  const ROWS = 72, AISLE_EVERY = 6;
   const pos = [], col = [];
   const C = (hex) => new THREE.Color(hex); // already linear: three converts a hex color as it's set
-  // the bench rows read slate blue from across the bowl (blue-painted benches over gray concrete risers)
-  const bench = C(0x7d8da6), riser = C(0x56606e), aisle = C(0xd2cdc2), concrete = C(0xa6a39b), blue = C(0x00274c),
+  group.add(stadiumSeating(G));
+  const aisle = C(0xd2cdc2), concrete = C(0xa6a39b), blue = C(0x00274c),
     maize = C(0xffcb05), brick = C(0x8a4d37), stone = C(0xcfc6b4), turfDark = C(0x2f6b2c);
   const quad = (a, b, c, d, color) => {
     pos.push(...a, ...b, ...c, ...a, ...c, ...d);
@@ -50,14 +51,18 @@ function buildBigHouse(group, colliders) {
     quad(at(k, i0, WALL_TOP - 0.25), at(k1, i1, WALL_TOP - 0.25), at(k1, i1, WALL_TOP), at(k, i0, WALL_TOP), concrete);
     // the walk around the field
     quad(at(k, i0, WALL_TOP), at(k1, i1, WALL_TOP), at(k1, i1 + AISLE_IN, WALL_TOP), at(k, i0 + AISLE_IN, WALL_TOP), concrete);
-    // the rows: a riser and a tread each
     const s0 = i0 + AISLE_IN, s1 = i1 + AISLE_IN, e0 = o0 - CONCOURSE, e1 = o1 - CONCOURSE;
-    for (let row = 0; row < ROWS; row++) {
-      const t0 = row / ROWS, t1 = (row + 1) / ROWS;
-      const ya = WALL_TOP + (SEAT_TOP - WALL_TOP) * t0, yb = WALL_TOP + (SEAT_TOP - WALL_TOP) * t1;
-      const ra0 = s0 + (e0 - s0) * t0, ra1 = s1 + (e1 - s1) * t0, rb0 = s0 + (e0 - s0) * t1, rb1 = s1 + (e1 - s1) * t1;
-      quad(at(k, ra0, ya), at(k1, ra1, ya), at(k1, ra1, yb), at(k, ra0, yb), isAisle ? aisle : riser);
-      quad(at(k, ra0, yb), at(k1, ra1, yb), at(k1, rb1, yb), at(k, rb0, yb), isAisle ? aisle : (row % 2 ? bench : C(0x74849d)));
+    // Concrete steps over the last tread take each aisle up to the
+    // concourse. Close their exposed ends over the adjacent seats.
+    if (isAisle) {
+      const left = (i, y) => at(k, e0 - (e0 - s0) / ROWS * (1 - i / RIM_STEPS), y);
+      const right = (i, y) => at(k1, e1 - (e1 - s1) / ROWS * (1 - i / RIM_STEPS), y);
+      for (let i = 1; i < RIM_STEPS; i++) {
+        const y = SEAT_TOP + i * RIM_RISE;
+        quad(left(i, y - RIM_RISE), right(i, y - RIM_RISE), right(i, y), left(i, y), aisle);
+        quad(left(i, y), right(i, y), right(i + 1, y), left(i + 1, y), aisle);
+        for (const edge of [left, right]) quad(edge(i, SEAT_TOP), edge(i + 1, SEAT_TOP), edge(i + 1, y), edge(i, y), concrete);
+      }
     }
     // the halo: blue fascia with a maize stripe over the top row, then the concourse to the outer wall
     quad(at(k, e0, SEAT_TOP), at(k1, e1, SEAT_TOP), at(k1, e1, RIM_Y - 0.15), at(k, e0, RIM_Y - 0.15), blue);
@@ -128,7 +133,7 @@ function buildBigHouse(group, colliders) {
     g.strokeText('MICHIGAN', 1024, 160, 1960);
     g.fillStyle = '#ffcb05';
     g.fillText('MICHIGAN', 1024, 160, 1960);
-    const tex = new THREE.CanvasTexture(phoneCanvas(cv)); // (half its size on a phone)
+    const tex = uploadOnce(new THREE.CanvasTexture(phoneCanvas(cv))); // (half its size on a phone)
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 8;
     // (cut out, not blended: a blended decal on the field didn't show over the end zone)
@@ -155,7 +160,7 @@ function buildBigHouse(group, colliders) {
       g.font = 'bold 230px "Arial Black", "Helvetica Neue", Arial, sans-serif';
       g.textAlign = 'center'; g.textBaseline = 'middle';
       g.fillText(String(n), 160, 118, 300);
-      const tex = new THREE.CanvasTexture(cv);
+      const tex = uploadOnce(new THREE.CanvasTexture(phoneCanvas(cv)));
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 8;
       numberTex.set(n, new THREE.MeshStandardNodeMaterial({ color: 0xf2f2ee, map: tex, transparent: true, depthWrite: false,
@@ -211,16 +216,13 @@ function buildBigHouse(group, colliders) {
     mMesh.rotation.y = -Math.PI / 2; // reads from the press box on the west side
     field.add(mMesh);
   }
-  // goalposts: maize uprights on a single post behind each end line
-  const postMat = new THREE.MeshStandardNodeMaterial({ color: 0xffcb05, roughness: 0.5 });
-  for (const s of [-1, 1]) {
-    const z = s * (L / 2 + EZ + 0.6);
-    const add = (geo, x, y, zz) => { const m = new THREE.Mesh(geo, postMat); m.position.set(x, y, zz); m.castShadow = true; field.add(m); };
-    add(new THREE.CylinderGeometry(0.12, 0.12, 3.05, 8), 0, 1.52, z + s * 1.5);
-    add(new THREE.BoxGeometry(0.15, 0.15, 1.6), 0, 3.05, z + s * 0.75);
-    add(new THREE.BoxGeometry(5.64, 0.12, 0.12), 0, 3.05, z);
-    for (const x of [-2.82, 2.82]) add(new THREE.CylinderGeometry(0.06, 0.06, 6.1, 6), x, 3.05 + 3.05, z);
-  }
+  // Collision belongs to the foot behind the end line, not the
+  // crossbar over it. Keep the uprights out of the static pitch batch.
+  const obstacles = buildPosts(group, 'stadium', [-1, 1].map(s => {
+    const d = s * (L / 2 + EZ + 2.1);
+    const x = P.cx + d * Math.sin(field.rotation.y), z = P.cz + d * Math.cos(field.rotation.y);
+    return { x, z, yaw: field.rotation.y + (s > 0 ? Math.PI : 0) };
+  }), (x, z) => G + Math.max(FIELD_Y + .04, bowlSurface(x, z) ?? FIELD_Y));
   group.add(field);
 
   // The press box and suites (2010) along the west side, the suites along the east, over the top rows. Toward the
@@ -261,6 +263,25 @@ function buildBigHouse(group, colliders) {
       }
     }
     colliders.push({ minX: Math.min(innerX, outerX), maxX: Math.max(innerX, outerX), minZ: z0, maxZ: z1, minY: G - 3, maxY: G + t.top, solid: true });
+    // The open band below the suite glazing. Paired supports, the rear windows in deep
+    // shade and a metal guard along the sill, all against the existing solid press box.
+    const frame = lin(0x465668), soffit = lin(0x132137), trim = lin(0x98a3aa);
+    const span = Math.floor((z1 - z0 - 6) / 6.4), bay = (z1 - z0 - 6) / span;
+    const lower = t.depth, base = y0 - 2.95;
+    xb(lower, lower + .08, base - .48, y0 + 1.34, z0 + 3, z1 - 3, soffit);
+    xb(lower, lower + .21, base - .58, base - .23, z0 + 3, z1 - 3, BLUE);
+    xb(lower + .15, lower + .26, base - .23, base - .16, z0 + 3, z1 - 3, trim);
+    for (let j = 0; j < span; j++) {
+      const z = z0 + 3 + j * bay;
+      xb(lower + .08, lower + .1, base + .25, y0 + .18, z + .43, z + bay - .4, SGLASS, SB.glass);
+      xb(lower + .08, lower + .24, base - .18, y0 + 1.32, z, z + .33, frame);
+      for (let k = 1; k <= 3; k++) {
+        const a = z + bay * k / 4;
+        xb(lower + .1, lower + .13, base, y0 + .18, a - .04, a + .04, MULL);
+        xb(lower + .2, lower + .24, base - .18, base + .92, a - .025, a + .025, trim);
+      }
+    }
+    xb(lower + .21, lower + .26, base + .89, base + .97, z0 + 3, z1 - 3, trim);
     // the field side's tiers
     let prevTop = y0;
     for (const [ga, gb, proj] of t.tiers) {
@@ -274,9 +295,27 @@ function buildBigHouse(group, colliders) {
       xb(face, face + 0.12, fa, y0 + ga - 0.1, z0 + 3, z1 - 3, BLUE);
       for (let z = z0 + 3 + 2.4; z < z1 - 3; z += 2.4) xb(face + 0.12, face + 0.16, fa + 0.05, y0 + ga - 0.15, z - 0.03, z + 0.03, BLUE_SEAM);
       xb(face, face + 0.2, fa - 0.25, fa, z0 + 3, z1 - 3, MAIZE);
-      xb(face - 0.1, face + 0.02, y0 + ga, y0 + gb, z0 + 3, z1 - 3, SGLASS, SB.glass);
-      for (let z = z0 + 3; z <= z1 - 2.99; z += 1.6) xb(face, face + 0.12, y0 + ga, y0 + gb, z - 0.05, z + 0.05, MULL);
-      xb(face, face + 0.14, y0 + gb, y0 + gb + 0.12, z0 + 3, z1 - 3, MULL);
+      // Window heads, darker returns under the overhangs and balustrades. Alternate banks
+      // of drawn shades break up what would otherwise be a single dark reflective strip.
+      const low = y0 + ga, high = y0 + gb;
+      const dark = lin(0x15243b), sky = lin(0x385268), blind = lin(0x5d6871);
+      for (let j = 0; j < span; j++) {
+        const z = z0 + 3 + bay * j;
+        const pattern = Math.floor(Math.abs(Math.sin(j * 53.73 + ga)) * 19);
+        xb(face - .1, face + .02, low, high, z, z + bay, [SGLASS, sky, dark, SGLASS][pattern % 4], SB.glass);
+        if (pattern % 3 === 1) xb(face + .02, face + .04, high - .7 - pattern * .10, high - .25,
+          z + .08, z + bay - .08, blind);
+        xb(face, face + .26, low - .12, high + .15, z - .11, z + .11, frame);
+        for (let k = 1; k <= 3; k++) {
+          const p = z + k * bay / 4;
+          xb(face, face + .14, low, high, p - .045, p + .045, MULL);
+        }
+      }
+      xb(face, face + .24, low, low + .34, z0 + 3, z1 - 3, soffit);
+      xb(face, face + .16, low + 1.21, low + 1.32, z0 + 3, z1 - 3, trim);
+      xb(face, face + .13, high - 1.24, high - 1.08, z0 + 3, z1 - 3, MULL);
+      xb(face, face + .42, high - .44, high + .12, z0 + 3, z1 - 3, soffit);
+      xb(face, face + .51, high + .12, high + .25, z0 + 3, z1 - 3, frame);
       prevTop = y0 + gb;
     }
     // the top: a maize stripe and the precast cap round it
@@ -362,7 +401,7 @@ function buildBigHouse(group, colliders) {
   cx2.font = '900 250px "Helvetica Neue", Helvetica, Arial, sans-serif';
   cx2.textAlign = 'center'; cx2.textBaseline = 'middle';
   cx2.fillText('GO BLUE', 620, 212, 1100);
-  const screenTex = new THREE.CanvasTexture(phoneCanvas(cv));
+  const screenTex = uploadOnce(new THREE.CanvasTexture(phoneCanvas(cv)));
   screenTex.colorSpace = THREE.SRGBColorSpace;
   screenTex.anisotropy = 8;
   const screenMat = new THREE.MeshBasicNodeMaterial({ map: screenTex });
@@ -379,7 +418,7 @@ function buildBigHouse(group, colliders) {
     bx.closePath();
     bx.fillStyle = '#ffcb05'; bx.fill();
   }
-  const backTex = new THREE.CanvasTexture(phoneCanvas(bv));
+  const backTex = uploadOnce(new THREE.CanvasTexture(phoneCanvas(bv)));
   backTex.colorSpace = THREE.SRGBColorSpace;
   backTex.anisotropy = 8;
   const backMat = new THREE.MeshStandardNodeMaterial({ map: backTex, roughness: 0.55 });
@@ -439,33 +478,42 @@ function buildBigHouse(group, colliders) {
   }
   // stood on the ground it was measured from: setOnTerrain leaves it be
   group.userData.terrain = 'set';
+  return obstacles;
 }
 
 function buildLandmarks(scene) {
   const group = new THREE.Group();
   group.name = 'AnnArborLandmarks';
   const colliders = [];
-  buildBigHouse(group, colliders);
+  const obstacles = buildBigHouse(group, colliders);
   // Burton Tower, Hill Auditorium and the Union, modelled by hand in place of the survey's blocks
-  const campus = buildCampusLandmarks(group, colliders, GEO.landmarks || {});
+  const signBands = [];
+  const campus = buildCampusLandmarks(group, colliders, GEO.landmarks || {}, signBands);
   // (the Michigan Theater's own model is left out at the person's wish: the survey's building stands there)
   // the rest, on the survey's own outlines
-  campus.push(...buildMoreLandmarks(group, colliders));
-  // the bronze block M where the Diag's walks meet
-  if (buildDiagM(group)) campus.push('the Diag M');
+  // (and where their tables and benches can be sat at: seats.js, from main.js)
+  // (and the shops walked into: their rooms, doors and furniture made near the player, main.js buildWalkIns)
+  const seats = [], walkIns = [], covered = [];
+  campus.push(...buildMoreLandmarks(group, colliders, seats, walkIns, signBands, covered));
   // Graffiti Alley beside the theater, painted over every surface
   if (buildGraffitiAlley(group, colliders)) campus.push('Graffiti Alley');
+  // the State Theatre's and the Michigan Theater's marquees, in place of the sheds the survey's outlines made
+  if (buildTheaterMarquees(group, colliders)) campus.push('the theater marquees');
   // the hundreds of small pieces they're built of, merged by material: a few dozen draws (merge-static.js)
   const reach = TIER.landmarkReach;
   // Lamp: on the Xbox the landmarks built as one mesh across the town (campus-landmarks.js, more-landmarks.js) are cut
   // by where they stand, so each building is culled and hidden on its own
   if (reach) for (const o of [...group.children]) if (/^(CampusLandmark|MoreLandmarks)/.test(o.name)) splitByCell(o, 300);
   const { before, after } = mergeStatic(group, 400, { share: !!reach });
+  if (!reach) for (const o of group.children) {
+    if (/^(CampusLandmark|MoreLandmarks)/.test(o.name) && o.isMesh && !o.material.transparent &&
+        !o.children.length && o.geometry.attributes.position.count > 36000) o.userData.drawCell = 460;
+  }
   // Lamp: on the Xbox none drawn beyond about a kilometre (the city's culling scales a distance by `farCut`)
   if (reach) group.traverse((o) => { if (o.isMesh && !o.userData.cullDistance) o.userData.cullDistance = reach / TIER.farCut; });
   console.info(`[landmarks] the Big House, ${campus.join(', ')}; ${before} pieces drawn as ${after}`);
   scene.add(group);
-  return { group, colliders };
+  return { group, colliders, seats, walkIns, signBands, obstacles, covered };
 }
 
 export { buildLandmarks, bryantParkLawn };

@@ -6,8 +6,11 @@ const MAX_RADIUS = 44;
 
 // Each action button shows a picture only; its words stay as the button's spoken name.
 const TOUCH_ICONS = {
-  Jump: 'i-jump', Handbrake: 'i-handbrake', Ascend: 'i-ascend', Descend: 'i-descend',
-  'Get in': 'i-get-in', 'Get out': 'i-get-out', 'Jump out': 'i-jump-out',
+  Sled: 'i-sled', 'Sled again': 'i-sled', 'Get off sled': 'i-get-out', 'Back to top': 'i-reset',
+  Jump: 'i-jump', Hop: 'i-jump', Wheelie: 'i-wheelie', Handbrake: 'i-handbrake', Ascend: 'i-ascend', Descend: 'i-descend',
+  'Ride bike': 'i-bike', 'Ride in kayak': 'i-kayak',
+  'Sniff hydrant': 'i-sniff', 'Sniff tree': 'i-sniff', 'Sniff lamppost': 'i-sniff',
+  'Return to human': 'i-walk', 'Get in': 'i-get-in', 'Get out': 'i-get-out', 'Jump out': 'i-jump-out',
 };
 
 class TouchControls {
@@ -16,6 +19,7 @@ class TouchControls {
     this.root = document.getElementById('touch-controls');
     this.stick = document.getElementById('touch-stick');
     this.knob = document.getElementById('touch-stick-knob');
+    this.boost = this.root?.querySelector('[data-touch-action="boost"]');
     this.buttons = this.root ? [...this.root.querySelectorAll('[data-touch-action]')] : [];
     this.buttonPointers = new Map();
     this.stickPointer = null;
@@ -24,7 +28,8 @@ class TouchControls {
     this.onAvailabilityChange = null;
     this.onGetInOut = null; // (main.js) the tap button: get in or out
     this.getInOut = this.root?.querySelector('[data-touch-tap="getinout"]') ?? null;
-    this.onHorn = null; // (main.js) the horn, one honk a tap, shown only while driving a car
+    this.hornHeld = false;
+    this.onHorn = null; // (main.js) horn or bark
     this.horn = this.root?.querySelector('[data-touch-tap="horn"]') ?? null;
     this.onSiren = null; // (main.js) lights and siren on or off, shown only in a cruiser or the ambulance (setSiren)
     this.siren = this.root?.querySelector('[data-touch-tap="siren"]') ?? null;
@@ -85,11 +90,15 @@ class TouchControls {
         if (!this.canInteract() || this.horn.hidden || event.button !== 0) return;
         event.preventDefault();
         event.stopPropagation();
+        this.hornHeld = true;
         this.horn.classList.add('is-pressed');
         this.onHorn?.();
       });
       for (const type of ['pointerup', 'pointercancel', 'pointerleave']) {
-        this.horn.addEventListener(type, () => this.horn.classList.remove('is-pressed'));
+        this.horn.addEventListener(type, () => {
+          this.hornHeld = false;
+          this.horn.classList.remove('is-pressed');
+        });
       }
     }
 
@@ -147,8 +156,9 @@ class TouchControls {
 
   setGetOutWords(words) {
     if (!this.getInOut || !this.root) return;
+    this.getInOut.hidden = this.mode === 'dog' && !words;
     this.getInOut.setAttribute('aria-label', words);
-    this.setIcon('getinout', TOUCH_ICONS[words] || 'i-get-in');
+    this.setIcon('getinout', words.startsWith('Play as ') ? 'i-paw' : TOUCH_ICONS[words] || 'i-get-in');
   }
 
   setIcon(action, id) {
@@ -157,23 +167,55 @@ class TouchControls {
   }
 
   setMode(mode) {
-    if (!['person', 'car', 'cyclist', 'helicopter', 'kayak'].includes(mode)) return;
+    if (!['person', 'dog', 'car', 'cyclist', 'helicopter', 'kayak'].includes(mode)) return;
     this.reset();
     if (!this.root) return;
     if (this.getInOut) {
       this.getInOut.hidden = false;
       this.setGetOutWords(mode === 'person' ? 'Get in' : 'Get out');
     }
-    if (this.horn) this.horn.hidden = mode !== 'car';
+    if (this.horn) {
+      const bark = this.controller.dog?.active;
+      this.horn.hidden = mode !== 'car' && !bark;
+      this.horn.setAttribute('aria-label', bark ? 'Bark' : 'Horn');
+      this.setIcon('horn', bark ? 'i-bark' : 'i-horn');
+    }
+    this.setIcon('tow', mode === 'dog' ? 'i-paw' : 'i-tow');
     this.mode = mode;
     if (this.siren) this.siren.hidden = mode !== 'car' || !this.sirenCan;
     if (this.tow) this.tow.hidden = mode !== 'car' || !this.towWords;
-    const labels = { up: mode === 'helicopter' ? 'Ascend' : mode === 'car' ? 'Handbrake' : 'Jump', down: 'Descend' };
+    const motorbike = mode === 'car' && this.controller.entities.car.bike && !this.controller.entities.car.quiet;
+    const bmx = mode === 'car' && this.controller.entities.car.bmx;
+    const labels = { boost: mode === 'dog' ? 'Zoom' : mode === 'person' ? 'Run' : bmx ? 'Trick' : 'NOS',
+      up: bmx ? 'Hop' : motorbike ? 'Wheelie' : this.controller.entities.person.sled ? 'Back to top' : mode === 'helicopter' ? 'Ascend' : mode === 'car' ? 'Handbrake' : 'Jump', down: 'Descend' };
     for (const button of this.buttons) {
       const action = button.getAttribute('data-touch-action');
-      button.hidden = (action === 'up' && mode !== 'person' && mode !== 'helicopter' && mode !== 'car') || (action === 'down' && mode !== 'helicopter');
+      button.hidden = (action === 'up' && mode !== 'person' && mode !== 'dog' && mode !== 'helicopter' && mode !== 'car') || (action === 'down' && mode !== 'helicopter')
+        || (action === 'boost' && !bmx && mode !== 'dog' && !(mode === 'car' && this.controller.entities.car.nos)
+          && !(mode === 'person' && this.controller.entities.person.stamina?.available));
+      if (action === 'boost') button.textContent = labels.boost;
       button.setAttribute('aria-label', labels[action]);
-      this.setIcon(action, TOUCH_ICONS[labels[action]]);
+      if (TOUCH_ICONS[labels[action]]) this.setIcon(action, TOUCH_ICONS[labels[action]]);
+    }
+  }
+
+  // Stepping into deep water, sitting down, etc. can leave the
+  // movement mode unchanged. Release just the boost without losing the stick.
+  setRunAvailable(available) {
+    if (!this.boost || (this.mode !== 'person' && this.mode !== 'dog')) return;
+    // On phones the charge ring is visible but the dashboard isn't.
+    // Explain why holding Run no longer works as the ring fills up.
+    if (this.available && available) {
+      const label = this.controller.entities[this.mode].stamina?.empty ? 'Release' : this.mode === 'dog' ? 'Zoom' : 'Run';
+      if (this.boost.textContent !== label) {
+        this.boost.textContent = label;
+        this.boost.setAttribute('aria-label', label);
+      }
+    }
+    if (this.boost.hidden === !available) return;
+    this.boost.hidden = !available;
+    if (!available) {
+      for (const [id, pointer] of this.buttonPointers) if (pointer.action === 'boost') this.releaseButton(id);
     }
   }
 
@@ -181,7 +223,7 @@ class TouchControls {
   setTow(words) {
     this.towWords = words;
     if (!this.tow) return;
-    this.tow.hidden = this.mode !== 'car' || !words;
+    this.tow.hidden = (this.mode !== 'car' && this.mode !== 'dog') || !words;
     if (words) this.tow.setAttribute('aria-label', words);
   }
 
@@ -245,6 +287,7 @@ class TouchControls {
   reset() {
     this.releaseStick(this.stickPointer);
     for (const pointerId of this.buttonPointers.keys()) this.releaseButton(pointerId);
+    this.hornHeld = false;
     this.horn?.classList.remove('is-pressed');
     for (const button of this.buttons) {
       button.classList.remove('is-pressed');

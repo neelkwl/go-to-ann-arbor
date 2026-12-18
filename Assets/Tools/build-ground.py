@@ -9,6 +9,8 @@
 # Run: .lamp/reference/venv/bin/python -I Assets/Tools/build-ground.py <app folder> [--out-suffix=-new]
 import glob, gzip, json, math, os, struct, sys
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from packed_data import plain, pack  # the game's packed files read as their plain formats, and packed again
 from PIL import Image
 
 ROOT = sys.argv[1]
@@ -23,9 +25,13 @@ GX0, GZ0 = -5304.0, -5070.0
 WALK = 5.0  # metres beyond a street's edge kept at its height too: its sidewalk, level across, so a bank
 # behind a sidewalk rises from the sidewalk's back edge instead of tilting the sidewalk up it
 SHOULDER = 6.0  # metres beyond that to where the ground is its own again
+# (Lamp: and level one more of the grid's samples out past the walk: they're 6 m apart, so the last level one often fell
+# on the walk or short of it and the next stood up the bank, and the walk between them tilted up the slope, on Geddes
+# 1.4 m across 6 m. The bank now rises from beyond the walk's back edge, a little steeper)
+LEVEL = WALK + STEP
 
 # --- The 10 m heights there are now (ELV2), for what the 1 m squares don't cover and for the base they're measured from
-eb = gzip.open(os.path.join(DATA, 'elevation.bin.gz')).read()
+eb = plain(os.path.join(DATA, 'elevation.bin.gz'))
 ex0, ez0, estep, ecols, erows, LO = struct.unpack('<6f', eb[4:28])  # LO: the lowest height, from which they're stored
 ecols, erows = int(ecols), int(erows)
 E = np.frombuffer(eb, '<u2', ecols * erows, 28).reshape(erows, ecols).astype(np.float64) / 100.0 + LO
@@ -117,7 +123,47 @@ src = open(os.path.join(ROOT, 'Web/js/city-geodata.js')).read()
 GEO = json.loads(src[src.index('{', src.index('export const GEO')):src.rindex('}') + 1])
 rg = GEO['roadGraph']
 nodes = np.array(rg['nodes']).reshape(-1, 2)
-river = gzip.open(os.path.join(DATA, 'river.bin.gz')).read()
+# (Lamp: the grid's samples within 3 m of a building, from the footprints (NYB1, as building-geodata.js reads them),
+# where the walk's extra level sample (LEVEL) isn't taken: there the ground keeps its old easing, so a house close to
+# the curb on a hillside isn't left on a cut bank metres tall)
+def building_cells():
+    data = gzip.open(os.path.join(ROOT, 'Web/js/building-geodata.bin.gz')).read()
+    magic, mlen, xlen = struct.unpack_from('<III', data, 0)
+    assert magic == 0x3142594e, 'not NYB1'
+    cur = {'m': 12, 'x': 12 + mlen, 'z': 12 + mlen + xlen}
+
+    def uint(s):
+        v = sh = 0
+        while True:
+            b = data[cur[s]]; cur[s] += 1
+            v |= (b & 127) << sh; sh += 7
+            if not b & 128:
+                return v
+
+    def delta(s):
+        v = uint(s)
+        return (v >> 1) ^ -(v & 1)
+
+    near = np.zeros((N, N), bool)
+    x = z = 0
+    for _ in range(uint('m')):
+        uint('m'); uint('m')  # height, kind
+        x0 = z0 = math.inf
+        x1 = z1 = -math.inf
+        for _ in range(uint('m')):
+            for _ in range(uint('m')):
+                for _ in range(uint('m')):
+                    x += delta('x'); z += delta('z')
+                    x0, x1, z0, z1 = min(x0, x * 0.5), max(x1, x * 0.5), min(z0, z * 0.5), max(z1, z * 0.5)
+        c0, c1 = max(0, int(math.ceil((x0 - 3 - GX0) / STEP))), min(N - 1, int((x1 + 3 - GX0) / STEP))
+        r0, r1 = max(0, int(math.ceil((z0 - 3 - GZ0) / STEP))), min(N - 1, int((z1 + 3 - GZ0) / STEP))
+        if c1 >= c0 and r1 >= r0:
+            near[r0:r1 + 1, c0:c1 + 1] = True
+    return near
+
+
+BUILT = building_cells()
+river = plain(os.path.join(DATA, 'river.bin.gz'))
 rdx0, rdz0, rdstep, rdcols, rdrows = struct.unpack('<5f', river[4:24])
 rdcols, rdrows = int(rdcols), int(rdrows)
 dig = np.frombuffer(river, np.uint8, rdcols * rdrows, 44).reshape(rdrows, rdcols)
@@ -168,7 +214,7 @@ for link in rg['links']:
     fa, fb = fa * fa * (3 - 2 * fa), fb * fb * (3 - 2 * fb)
     h = h + (node_h[a] - h[0]) * fa + (node_h[b] - h[-1]) * fb
     half = w / 2
-    reach = half + WALK + SHOULDER
+    reach = half + LEVEL + SHOULDER
     for s in range(len(line) - 1):
         p, q = line[s], line[s + 1]
         mx, mz = (p + q) / 2
@@ -185,7 +231,8 @@ for link in rg['links']:
         l2 = ex * ex + ez * ez or 1e-9
         t = np.clip(((sx - p[0]) * ex + (sz - p[1]) * ez) / l2, 0, 1)
         d = np.hypot(sx - p[0] - ex * t, sz - p[1] - ez * t)
-        u = np.clip((d - half - WALK) / SHOULDER, 0, 1)
+        u = np.where(BUILT[r0_:r1_ + 1, c0_:c1_ + 1], np.clip((d - half - WALK) / SHOULDER, 0, 1),
+                     np.clip((d - half - LEVEL) / SHOULDER, 0, 1))
         wt = np.where(d < reach, 1 - u * u * (3 - 2 * u), 0)
         target = h[s] + (h[s + 1] - h[s]) * t
         tsum[r0_:r1_ + 1, c0_:c1_ + 1] += wt * target
@@ -325,6 +372,68 @@ for o in OVP:
             sub = np.where(lower, target, sub)
         H[r0_:r1_ + 1, c0_:c1_ + 1] = sub
 print(f'beside them: {wall_cells} cuts to the grade at the foot of their retaining walls')
+
+# --- (Lamp) Depot St dips under Broadway's bridge. Broadway's deck comes down to the ground at Beakes and Division only
+# 20 m from where Depot passes under it at a skew, and the ground there falls only 2.2 m to Depot, so the deck, its
+# arch and its abutment stood in Depot's lanes and sidewalks (a rider's head through the concrete). Depot's own grade
+# is lowered by DIP under the deck, its width and sidewalks (WALK) flat across at that, easing back to its grade over
+# EASE metres either way along it, and Carey St, which meets it just east of the bridge, comes down with it from its
+# own end; beside them the ground rises from the walk's back edge in a bank (river.js stands the abutment and the pier
+# clear of it, and terrain.js raises the deck's south approach to clear it)
+DIP_AT, DIP, DIP_FLAT, DIP_EASE = np.array([470.4, -859.7]), 1.4, 16.0, 36.0
+DIP_JOIN = np.array([486.7, -851.9])  # where Carey St meets Depot St
+
+
+def dip_of(dist):
+    f = np.clip((dist - DIP_FLAT) / DIP_EASE, 0, 1)
+    return DIP * (1 - f * f * (3 - 2 * f))
+
+
+dip_cells = 0
+H0 = H.copy()  # (each street's grade read before any of them is cut)
+for r in GEO['roads']:
+    if r[0] not in ('Depot St', 'Carey St'):
+        continue
+    pts = np.array(r[-1]).reshape(-1, 2)
+    if len(pts) < 2:
+        continue
+    line = []
+    for p_, q_ in zip(pts, pts[1:]):
+        L = float(np.hypot(*(q_ - p_)))
+        n = max(1, int(math.ceil(L / 2)))
+        line += [p_ + (q_ - p_) * (t / n) for t in range(n + 1)]
+    line = np.array(line)
+    # how far along the streets from under the bridge: Depot straight from it, Carey by way of where it meets Depot
+    if r[0] == 'Depot St':
+        dist = np.hypot(*(line - DIP_AT).T)
+    else:
+        dist = np.hypot(*(line - DIP_JOIN).T) + float(np.hypot(*(DIP_JOIN - DIP_AT)))
+    dip = dip_of(dist)
+    if dip.max() < 0.01:
+        continue
+    prof = bilinear(H0, GX0, GZ0, STEP, line[:, 0], line[:, 1])
+    half = r[1] / 2 + WALK
+    reach = half + SHOULDER
+    for s in range(len(line) - 1):
+        if dip[s] < 0.01 and dip[s + 1] < 0.01:
+            continue
+        p_, q_ = line[s], line[s + 1]
+        c0_ = max(0, int((min(p_[0], q_[0]) - reach - GX0) / STEP))
+        c1_ = min(N - 1, int((max(p_[0], q_[0]) + reach - GX0) / STEP) + 1)
+        r0_ = max(0, int((min(p_[1], q_[1]) - reach - GZ0) / STEP))
+        r1_ = min(N - 1, int((max(p_[1], q_[1]) + reach - GZ0) / STEP) + 1)
+        sx, sz = np.meshgrid(gx[c0_:c1_ + 1], gz[r0_:r1_ + 1])
+        ex, ez = q_ - p_
+        l2 = ex * ex + ez * ez or 1e-9
+        t = np.clip(((sx - p_[0]) * ex + (sz - p_[1]) * ez) / l2, 0, 1)
+        dd = np.hypot(sx - p_[0] - ex * t, sz - p_[1] - ez * t)
+        u = np.clip((dd - half) / SHOULDER, 0, 1)
+        target = prof[s] - dip[s] + (prof[s + 1] - dip[s + 1] - prof[s] + dip[s]) * t + u * 4  # (the bank beside it)
+        sub = H[r0_:r1_ + 1, c0_:c1_ + 1]
+        lower = (target < sub - 0.005) & (dd < reach)
+        dip_cells += int(lower.sum())
+        H[r0_:r1_ + 1, c0_:c1_ + 1] = np.where(lower, target, sub)
+print(f'Depot St under Broadway: {dip_cells} cuts, {DIP} m down under the bridge')
 print(f'under the streets\' own bridges: {cut_cells} cuts to the grade of the road or railway under them')
 
 H = np.clip(H, LO, 600)
@@ -373,3 +482,6 @@ body = river[:44 + n + (n % 2)]
 with gzip.open(os.path.join(DATA, f'river{SUFFIX}.bin.gz'), 'wb', 9) as f:
     f.write(body + np.round(lvl * 100).astype('<i2').tobytes())
 print('river levels', lcols, 'x', lrows, os.path.getsize(os.path.join(DATA, f'river{SUFFIX}.bin.gz')) // 1024, 'KB')
+
+# packed for the game's download (pack-map-data.mjs)
+pack()

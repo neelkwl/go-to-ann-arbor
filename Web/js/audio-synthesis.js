@@ -1,5 +1,5 @@
-import { XBOX } from './device-tier.js';
-import { CAR_RATIOS, BUS_RATIOS, FAST_RATIOS, newGearState, shiftGear, engineRPM } from './gearbox.js';
+import { XBOX, TIER } from './device-tier.js';
+import { CAR_RATIOS, BUS_RATIOS, FAST_RATIOS, BIKE_RATIOS, BIKE_IDLE, newGearState, shiftGear, engineRPM } from './gearbox.js';
 // Shared procedural audio and continuously running, mono vehicle voices. Spatial placement and overall mixing
 // belong to the caller; every source and processing node created by a voice is released by dispose().
 
@@ -19,6 +19,43 @@ function randomSequence(seed) {
   return () => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return state / 4294967296;
+  };
+}
+
+// One short voiced puff through the changing resonances of an opening
+// muzzle. The uneven glottal pulses, growl and air share the same attack.
+// Rendered just twice, on demand. Breed and distance are applied on play.
+export function dogVoice(rate, seed) {
+  const random = randomSequence(seed);
+  const tau = Math.PI*2;
+  let y1 = 0, y2 = 0, y3 = 0, y4 = 0, y5 = 0, y6 = 0;
+  let cycle = 0, rasp = 0, prev = 0, flow = 0, pitch = 1, amplitude = 1;
+  const tune = seed & 1 ? 1.03 : .935;
+  const burst = seed & 1 ? .041 : .033;
+  return t => {
+    const open = (1 - Math.exp(-t*89))*Math.exp(-Math.max(0,t-.046)*9.3);
+    const freq = (128 + 146*open + 7*Math.sin(t*79))*tune*pitch;
+    cycle += freq/rate;
+    if (cycle >= 1) {
+      cycle -= 1;
+      pitch = .913 + .168*random();
+      amplitude = .72 + .28*random();
+    }
+    const hiss = random()*2 - 1;
+    rasp += (hiss-rasp)*.22;
+    const core = cycle < .55 ? amplitude*Math.sin(cycle*5.712)**2 : 0;
+    const puff = (core-flow)*18 + hiss*(.088 + .18*Math.exp(-t*32)) + .42*rasp;
+    flow = core;
+    const air = puff - prev;
+    prev = puff;
+    // Damped, broad peaks at the throat, open jaw and nose.
+    const a = puff + 1.946*Math.cos(tau*(364+292*open)/rate)*y1 - .947*y2;
+    const b = puff + 1.917*Math.cos(tau*(1080+355*open)/rate)*y3 - .919*y4;
+    const c = air + 1.867*Math.cos(tau*2870/rate)*y5 - .872*y6;
+    const pressure = .033*(a-y2) + .024*(b-y4) + .015*(c-y6);
+    y2=y1; y1=a; y4=y3; y3=b; y6=y5; y5=c;
+    const env = (1-Math.exp(-410*t))*Math.exp(-Math.max(0,t-burst)*11.2);
+    return Math.tanh(pressure*1.47)*env;
   };
 }
 
@@ -318,7 +355,8 @@ export function createSynthResources(context) {
   }
   // made ahead, a little at a time, so the first sports car within earshot costs no frame (~30 ms each); not on the
   // Xbox, short of memory, where only those heard are made
-  if (!XBOX) makeAhead(fastJobs);
+  // (nor on a phone, where memory is as short)
+  if (!XBOX && TIER.name !== 'phone') makeAhead(fastJobs);
   return {
     noise,
     impulse,
@@ -404,7 +442,7 @@ export function createMotorVoice(context, resources, kind, output) {
     const suv = kind === 'suv' || v8;
     const sound = resources.combustion[truck ? 'bus' : kind];
     const bankRatio = sound.highExhaust.duration / sound.exhaust.duration;
-    const idle = truck ? 560 : bus ? 620 : v8 ? 680 : suv ? 710 : kind === 'moto' || inline4 ? 1050 : exotic ? 700 : turbo || na4 ? 820 : 780;
+    const idle = truck ? 560 : bus ? 620 : v8 ? 680 : suv ? 710 : inline4 ? BIKE_IDLE : kind === 'moto' ? 1050 : exotic ? 700 : turbo || na4 ? 820 : 780;
     // the exotic revs on a little past where the gearbox's dial stops (its revs worked out as a sedan's, then raised a
     // tenth: any more and it screams thin rather than sings)
     const revs = exotic ? 1.1 : 1;
@@ -450,7 +488,7 @@ export function createMotorVoice(context, resources, kind, output) {
         chirp.frequency.exponentialRampToValueAtTime(1900 * doppler, now + 0.09);
       };
     }
-    const ratios = bus ? BUS_RATIOS : v8 || exotic ? FAST_RATIOS : CAR_RATIOS;
+    const ratios = bus ? BUS_RATIOS : inline4 ? BIKE_RATIOS : v8 || exotic ? FAST_RATIOS : CAR_RATIOS;
     const box = newGearState();
     let rpm = idle, throttle = 0, previousTime = -1;
     const exhaust = loop(sound.exhaust);
@@ -522,7 +560,7 @@ export function createMotorVoice(context, resources, kind, output) {
       lowBankLevel(Math.cos(blend * Math.PI / 2), now);
       highBankLevel(Math.sin(blend * Math.PI / 2), now);
       mechanicalRate(rpm / sound.referenceRPM * pitch, now);
-      const cutoff = (bus ? 480 : 650) + rpm * (exotic ? 0.3 : v8 ? 0.2 : na4 || inline4 ? 0.27 : 0.24);
+      const cutoff = (bus ? 480 : 650) + rpm * (exotic ? 0.3 : v8 ? 0.2 : inline4 ? 0.20 : na4 ? 0.27 : 0.24);
       const exhaustIdle = (truck ? 0.2 : bus ? 0.16 : suv ? 0.13 : 0.11) * loud;
       const mechanicalIdle = truck ? 0.16 : bus ? 0.10 : 0.03;
       if (upshift) {

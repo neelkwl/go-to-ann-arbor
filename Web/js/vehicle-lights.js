@@ -1,17 +1,19 @@
 import * as THREE from 'three/webgpu';
 
-// A restrained pair of low beams. Intensity is calibrated for inverse-square decay (the previous lights used 1.22).
+// Soft low beams. A gentler falloff lights the lane without blowing out nearby cars.
+// (Lamp: the two beams wide, soft-edged and turned in a touch, aimed a little further out, so they meet in one pool on the
+// road ahead: narrow and apart, they lit two bright wings close in front of the hood, a butterfly on the asphalt)
 // Keep these ordinary, unshadowed spots so they stay in the clustered lighting path.
 const HEADLIGHTS = {
   color: 0xfff8ec,
-  intensity: 700,
-  busIntensity: 900,
+  intensity: 34,
+  busIntensity: 56,
   distance: 36,
-  angle: 0.14,
-  penumbra: 0.85,
-  decay: 2,
-  pitch: 0.145,
-  toeOut: 0.005,
+  angle: 0.4,
+  penumbra: 0.95,
+  decay: 1.05,
+  pitch: 0.042,
+  toeOut: -0.06,
   noseOffset: 0.08
 };
 
@@ -25,8 +27,7 @@ function placeVehicleHeadlight(spot, spec, side, matrix = null) {
   const z = spec.zFront + HEADLIGHTS.noseOffset;
   const aim = 10;
   spot.position.set(x, y, z);
-  // The upper cone edge stays just below the vehicle's horizon. A soft circular cone approximates a low beam;
-  // it is not a projector cutoff. Aim relative to the chassis so bumps, banking and highway slopes carry the beam.
+  // A soft low beam aimed relative to the chassis so banking and highway slopes carry the light.
   spot.target.position.set(x + side * aim * HEADLIGHTS.toeOut, y - aim * Math.tan(HEADLIGHTS.pitch), z + aim);
   if (matrix) {
     spot.position.applyMatrix4(matrix);

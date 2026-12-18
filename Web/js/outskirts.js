@@ -1,12 +1,13 @@
 import * as THREE from 'three/webgpu';
 import { positionWorld, vec2, vec3, vec4, float, floor, fract, sin, dot, mix, smoothstep, abs, fwidth, min, step, clamp, length, texture, uniform, attribute, uv, cameraPosition } from 'three/tsl';
-import { TOWN_BOUNDS, TOWN_EDGE, TOWN_EDGE_PATCHES, BLOCKS, ROADS, WATER_POLYGONS, PARKING_LOTS, inTown, freewayAt } from './city-config.js';
+import { TOWN_BOUNDS, TOWN_EDGE, TOWN_EDGE_PATCHES, BLOCKS, ROADS, WATER_POLYGONS, PARKING_PAVING, inTown, freewayAt } from './city-config.js';
 import { GEO } from './city-geodata.js';
 import { groundHeight, cityGround, GROUND_ORDER } from './terrain.js';
 import { coreTriangles, coreHeightAt, underDrops } from './ground-core.js';
 import { cityUniforms } from './tsl-materials.js';
 import { seasonDay } from './seasons.js';
-import { log, hot } from '../lamp-game.js';
+import { log } from '../lamp-game.js';
+import { TOWN_SIZE, TOWN_X0, TOWN_Z0, TOWN_PX, townColor, townGlow } from './town-map.js';
 import { TIER, XBOX } from './device-tier.js';
 
 // Washtenaw County around the detailed city: the real hills and the Huron valley (terrain.js) as farm fields, woodlots
@@ -14,32 +15,6 @@ import { TIER, XBOX } from './device-tier.js';
 
 const hash = (p) => fract(sin(dot(p, vec2(127.1, 311.7))).mul(43758.5453));
 
-// The town seen from far off or from the air, where its own ground, houses and trees aren't drawn: one picture of it
-// from above (`paintTown`, once the buildings and trees are made) laid on the coarse ground under the city: its streets,
-// blocks (lawn or paving), parks, lots, the river, roofs and tree crowns in the season's color; and a second, half as
-// fine, of what glows at night (the streets, their lamps, the lots, a little of the buildings) whose green is the
-// town's own outline. 4096 px over the town (~2 m a pixel) on full and light, 2048 on a phone, the Xbox and the slow
-// tier; the paintings are let go once they're on the GPU. Until it's painted the town is the suburbs' canopy below
-const TOWN_SIZE = Math.max(TOWN_BOUNDS.maxX - TOWN_BOUNDS.minX, TOWN_BOUNDS.maxZ - TOWN_BOUNDS.minZ) + 40;
-const TOWN_X0 = (TOWN_BOUNDS.minX + TOWN_BOUNDS.maxX - TOWN_SIZE) / 2, TOWN_Z0 = (TOWN_BOUNDS.minZ + TOWN_BOUNDS.maxZ - TOWN_SIZE) / 2;
-const TOWN_PX = TIER.name === 'full' || TIER.name === 'light' ? 4096 : 2048;
-function townTexture(size) {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = size; // (blank till it's painted, at its size: the GPU's copy is made once)
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.flipY = false;
-  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.anisotropy = TIER.antialias ? 8 : 4;
-  tex.userData.size = size;
-  tex.onUpdate = () => { if (tex.image === canvas) canvas.width = canvas.height = 1; };
-  return tex;
-}
-const townColor = townTexture(TOWN_PX);
-townColor.colorSpace = THREE.SRGBColorSpace;
-const townGlow = townTexture(TOWN_PX / 2);
-townGlow.colorSpace = THREE.NoColorSpace;
-// (a new version of this file makes its own: these let go)
-hot(import.meta).dispose(() => { townColor.dispose(); townGlow.dispose(); });
 // the trees' color from above by the season (painted with the town; the suburbs' canopy takes it too)
 const uCanopy = uniform(new THREE.Color(0x3f6a2c));
 
@@ -153,7 +128,7 @@ function paintTown({ blocks = [], canopy = null } = {}) {
   ctx.fillStyle = '#557d36';
   for (const park of GEO.parks || []) for (const r of park.rings || []) { ring(ctx, r); ctx.fill(); }
   ctx.fillStyle = '#58585a';
-  for (const lot of PARKING_LOTS || []) { rings(ctx, lot); ctx.fill('evenodd'); }
+  for (const lot of PARKING_PAVING || []) { rings(ctx, lot); ctx.fill('evenodd'); }
   ctx.strokeStyle = '#48484a';
   for (const r of streets) {
     ctx.lineWidth = Math.max(5, r.w || 8);
@@ -194,7 +169,7 @@ function paintTown({ blocks = [], canopy = null } = {}) {
   for (const q of TOWN_EDGE_PATCHES) { ring(gx, q.pts); gx.fill(); }
   gx.globalCompositeOperation = 'lighter';
   gx.fillStyle = 'rgb(60, 0, 0)';
-  for (const lot of PARKING_LOTS || []) { rings(gx, lot); gx.fill('evenodd'); }
+  for (const lot of PARKING_PAVING || []) { rings(gx, lot); gx.fill('evenodd'); }
   for (const r of streets) {
     gx.strokeStyle = r.highway || (r.w || 0) >= 15 ? 'rgb(110, 0, 0)' : 'rgb(50, 0, 0)';
     gx.lineWidth = Math.max(6, (r.w || 8) * 0.8);
@@ -204,20 +179,24 @@ function paintTown({ blocks = [], canopy = null } = {}) {
   gx.fillStyle = 'rgb(140, 0, 0)';
   const lamps = streetLamps(35);
   for (let i = 0; i < lamps.length; i += 2) gx.fillRect(lamps[i] - 3, lamps[i + 1] - 3, 6, 6);
-  // lit windows: a little of most buildings, more of the big ones
+  // Lit windows in R, heights in the unused B channel, in half metres.
+  // The same map feeds the aerial view and the reflections of the city.
+  const heights = TIER.name === 'full' || TIER.name === 'light';
   for (const blk of blocks) {
     for (const f of blk.footprints || []) {
       if (!f.pts || f.pts.length < 3) continue;
       const [x, z] = firstPoint(f.pts), r = rand(z + 7, x);
-      if (r < 0.35) continue;
-      gx.fillStyle = `rgb(${Math.round((f.h > 14 ? 60 : 30) * r)}, 0, 0)`;
-      ring(gx, f.pts); gx.fill();
+      if (!heights && r < 0.35) continue;
+      const light = r < 0.35 ? 0 : Math.round((f.h > 14 ? 60 : 30) * r);
+      gx.fillStyle = `rgb(${light}, 0, ${heights ? Math.min(255, Math.round(f.h * 2)) : 0})`;
+      rings(gx, [f.pts, ...(f.holes || [])]); gx.fill('evenodd');
     }
   }
   gx.globalCompositeOperation = 'source-over';
 
   for (const [tex, canvas] of [[townColor, c], [townGlow, g.c]]) {
     tex.image = canvas;
+    tex.userData.paintedAt = performance.now();
     // (the painting let go once it's on the GPU: 64 MB at 4096 px)
     tex.onUpdate = () => { canvas.width = canvas.height = 1; tex.onUpdate = null; };
     tex.needsUpdate = true;
@@ -275,7 +254,10 @@ function buildOutskirts(scene) {
   group.name = 'Outskirts';
   const B = TOWN_BOUNDS;
   // a 50 m grid of the real heights out to 6 km beyond the city, with a hole where the city is
-  const STEP = 50, MARGIN = 6000;
+  // (a 100 m grid on a phone, not the Xbox: a quarter the corners, each set at the lowest of the ground round it so the
+  // coarser land stays under the town's own where they meet)
+  const LIGHT = TIER.name === 'phone' && !XBOX;
+  const STEP = LIGHT ? 100 : 50, MARGIN = 6000;
   const x0 = Math.floor((B.minX - MARGIN) / STEP) * STEP, x1 = Math.ceil((B.maxX + MARGIN) / STEP) * STEP;
   const z0 = Math.floor((B.minZ - MARGIN) / STEP) * STEP, z1 = Math.ceil((B.maxZ + MARGIN) / STEP) * STEP;
   const nx = (x1 - x0) / STEP + 1, nz = (z1 - z0) / STEP + 1;
@@ -283,7 +265,9 @@ function buildOutskirts(scene) {
   for (let j = 0; j < nz; j++) {
     for (let i = 0; i < nx; i++) {
       const x = x0 + i * STEP, z = z0 + j * STEP, k = (j * nx + i) * 3;
-      pos[k] = x; pos[k + 1] = groundHeight(x, z) - 0.15; pos[k + 2] = z;
+      let y = groundHeight(x, z);
+      if (LIGHT) for (let u = -STEP / 2; u <= STEP / 2; u += STEP / 4) for (let v = -STEP / 2; v <= STEP / 2; v += STEP / 4) y = Math.min(y, groundHeight(x + u, z + v));
+      pos[k] = x; pos[k + 1] = y - 0.15; pos[k + 2] = z;
     }
   }
   // in PIECES x PIECES pieces of the grid, so those behind the camera or out to the side aren't drawn (one piece on the
@@ -380,6 +364,7 @@ function buildOutskirts(scene) {
   fgeo.computeBoundingSphere();
   const under = new THREE.Mesh(fgeo, mat);
   under.name = 'CityUnderground';
+  under.userData.drawCell = 1180;
   under.receiveShadow = true;
   under.renderOrder = GROUND_ORDER;
   under.userData.terrain = 'set';
@@ -440,6 +425,7 @@ function undergroundOf({ core, under }, B, mat) {
   geo.computeBoundingSphere();
   const mesh = new THREE.Mesh(geo, mat);
   mesh.name = 'CityUnderground';
+  mesh.userData.drawCell = 1180;
   mesh.receiveShadow = true;
   mesh.renderOrder = GROUND_ORDER;
   mesh.userData.terrain = 'set';

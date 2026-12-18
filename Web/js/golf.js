@@ -1,7 +1,11 @@
 import * as THREE from 'three/webgpu';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { drawOver } from './terrain.js';
-import { createParkLawnMaterial, treeWind } from './tsl-materials.js';
+import { drawOver, footbridgeTop } from './terrain.js';
+import { TRAIL_RISE, TRAIL_PULL } from './ground-lifts.js';
+import { trailFinish } from './hiking-trails.js';
+import { earthMaterial } from './forest-tread.js';
+import { createParkLawnMaterial, createTrailMaterials, treeWind, cityUniforms } from './tsl-materials.js';
+import { TIER } from './device-tier.js';
 import { uv, vec3, float, sin, cos, time, clamp, mix, positionGeometry, positionLocal, instanceIndex, transformNormalToView, varying, normalize, frontFacing } from 'three/tsl';
 import { GOLF_HOLES } from './golf-holes.js';
 
@@ -44,7 +48,7 @@ function tagged(geo, angle) {
 
 // A strip `w` wide along a line of flat x, z pairs, at height y: mitred at each bend (capped where it turns sharply)
 // and cut every couple of metres along its length, so it follows the ground it's laid on
-function ribbon(flat, w, y) {
+function ribbon(flat, w, y, trail = false, finish = null) {
   const h = w / 2;
   const P = [];
   for (let i = 0; i + 1 < flat.length; i += 2) {
@@ -52,7 +56,8 @@ function ribbon(flat, w, y) {
     if (P.length && Math.hypot(x - P[P.length - 1][0], z - P[P.length - 1][1]) < 0.05) continue;
     P.push([x, z]);
   }
-  if (P.length < 2) return emptyGeo();
+  if (P.length < 2) return trail ? null : emptyGeo();
+  if (trail) softenBends(P, h);
   // each point's offset to the left: the average of its two segments' normals, lengthened to keep the width
   const L = [];
   const dir = (a, b) => { const dx = b[0] - a[0], dz = b[1] - a[1], l = Math.hypot(dx, dz); return [dx / l, dz / l]; };
@@ -65,15 +70,29 @@ function ribbon(flat, w, y) {
     const cos = Math.max(0.5, nx * -d1[1] + nz * d1[0]);
     L.push([nx * h / cos, nz * h / cos]);
   }
+  // At adjacent tight bends a miter may reach past the next cross-section.
+  // Limit it to just short of their intersection. The two signed triangle
+  // areas then stay positive, including between the cuts down each strip.
+  if (trail) for (let i = 0; i + 1 < P.length; i++) {
+    const a = L[i], b = L[i + 1];
+    const dx = P[i + 1][0] - P[i][0], dz = P[i + 1][1] - P[i][1];
+    const cross = Math.abs(a[0] * b[1] - a[1] * b[0]);
+    if (cross < 1e-8) continue;
+    const ka = 0.98 * (dx * b[1] - dz * b[0]) / cross;
+    const kb = 0.98 * (dx * a[1] - dz * a[0]) / cross;
+    if (ka < 1) { a[0] *= ka; a[1] *= ka; }
+    if (kb < 1) { b[0] *= kb; b[1] *= kb; }
+  }
   // (written straight into its arrays, counted first: a course's ribbons are tens of thousands of quads)
   let quads = 0;
   for (let i = 0; i + 1 < P.length; i++) quads += Math.max(1, Math.ceil(Math.hypot(P[i + 1][0] - P[i][0], P[i + 1][1] - P[i][1]) / 2));
   const pos = new Float32Array(quads * 18), nor = new Float32Array(quads * 18);
-  let o = 0;
+  const walk = trail ? new Float32Array(quads * 12) : null;
+  let o = 0, length = 0, v = 0;
   const put = (x, z) => { pos[o] = x; pos[o + 1] = y; pos[o + 2] = z; nor[o + 1] = 1; o += 3; };
   for (let i = 0; i + 1 < P.length; i++) {
     const [x0, z0] = P[i], [x1, z1] = P[i + 1];
-    const n = Math.max(1, Math.ceil(Math.hypot(x1 - x0, z1 - z0) / 2));
+    const span = Math.hypot(x1 - x0, z1 - z0), n = Math.max(1, Math.ceil(span / 2));
     for (let k = 0; k < n; k++) {
       const t0 = k / n, t1 = (k + 1) / n;
       const ax = x0 + (x1 - x0) * t0, az = z0 + (z1 - z0) * t0, bx = x0 + (x1 - x0) * t1, bz = z0 + (z1 - z0) * t1;
@@ -82,11 +101,21 @@ function ribbon(flat, w, y) {
       // A, C, B and A, D, C: A and B either side at the start, C and D at the end
       put(ax + lx0, az + lz0); put(bx - lx1, bz - lz1); put(ax - lx0, az - lz0);
       put(ax + lx0, az + lz0); put(bx + lx1, bz + lz1); put(bx - lx1, bz - lz1);
+      if (walk) {
+        // Across the path (-1 to 1), and metres along a paved walk.
+        // Earth has no joints. Carry its finish in the same channel so
+        // chips, dirt and gravel share one material and draw call.
+        const a = finish ?? length + t0 * span, b = finish ?? length + t1 * span;
+        walk.set([1, a, -1, b, -1, a, 1, a, 1, b, -1, b], v);
+        v += 12;
+      }
     }
+    length += span;
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  if (walk) geo.setAttribute('walk', new THREE.BufferAttribute(walk, 2));
   return geo;
 }
 
@@ -284,23 +313,77 @@ function buildGolf(group, golf, flatGeo, toRing, y) {
   sticks.name = 'GolfPins';
 }
 
+// Ease gentle corners of the visual strip, keeping the ends fixed. A quadratic
+// fillet misses the mapped corner by at most 15 cm. Leave tight turns alone
+// where its inside edge would fold over itself.
+function softenBends(points, h) {
+  const out = [points[0]];
+  for (let i = 1; i + 1 < points.length; i++) {
+    const [x, z] = points[i], [ax, az] = points[i - 1], [bx, bz] = points[i + 1];
+    const a = Math.hypot(x - ax, z - az), b = Math.hypot(x - bx, z - bz);
+    const dx = (ax - x) / a, dz = (az - z) / a, ex = (bx - x) / b, ez = (bz - z) / b;
+    const s = 0.5 * Math.hypot(dx + ex, dz + ez); // sine of half the turn
+    const d = Math.min(a * 0.32, b * 0.32, h * 1.5, 0.3 / Math.max(0.01, s));
+    if (s < 0.065 || d * (1 - s * s) < h * s || d < 0.35) {
+      out.push(points[i]);
+      continue;
+    }
+    out.push([x + dx * d, z + dz * d], [x + (dx + ex) * d / 4, z + (dz + ez) * d / 4], [x + ex * d, z + ez * d]);
+  }
+  out.push(points[points.length - 1]);
+  points.splice(0, points.length, ...out);
+}
+
+// Stop a painted path at the bridge carrying it. Test only runs
+// entering a deck from an end, so a path crossing underneath is left
+// intact. Leave a small overlap to cover the end of the last plank.
+function groundTrail(t) {
+  let first = 2, last = t.length - 2;
+  const p = t.slice(2);
+  function trim(i, end, inc) {
+    for (; i !== end; i += inc) {
+      const x = t[i], z = t[i + 1], dx = t[i + inc] - x, dz = t[i + inc + 1] - z;
+      const length = Math.hypot(dx, dz);
+      if (length < .01) continue;
+      const ux = dx / length, uz = dz / length;
+      for (let s = 0; s < length; s += .25) {
+        if (Number.isFinite(footbridgeTop(x + ux * s, z + uz * s, ux, uz, true))) continue;
+        const cut = Math.max(0, s - .4);
+        p[i - 2] = x + ux * cut;
+        p[i - 1] = z + uz * cut;
+        return i;
+      }
+    }
+    return end;
+  }
+  first = trim(first, last, 2);
+  if (first === last) return null;
+  last = trim(last, first, -2);
+  if (first === 2 && last === t.length - 2) return p;
+  return last > first ? p.slice(first - 2, last) : null;
+}
+
 // Trails through the parks, woods and campus lawns (GEO.trails from build-annarbor.py, OpenStreetMap's paths and
 // footways with the city's Non-Motorized Routes' materials, and the city's trails and shared-use paths OSM is missing):
 // packed dirt or gravel on the woodland paths (kind 1), pale gray concrete on the park walks (0), dark asphalt on the
 // bike paths and shared-use paths (2). The boardwalks (3) and steps (4) are bike-routes.js's
-function buildTrails(group, trails, y) {
+function buildTrails(group, trails, lawnY) {
   if (!trails) return;
-  const dirt = [], paved = [], asphalt = [];
+  const fine = TIER.name === 'full' || TIER.name === 'light';
+  const paths = [[], [], []];
   for (const t of trails) {
-    if (t.length < 6 || t[0] > 2) continue;
-    (t[0] === 1 ? dirt : t[0] === 2 ? asphalt : paved).push(ribbon(t.slice(2), t[1], t[0] === 1 ? y : y + (t[0] === 2 ? 0.008 : 0.004)));
+    const k = t[0];
+    if (t.length < 6 || !paths[k]) continue;
+    const strip = groundTrail(t);
+    if (!strip) continue;
+    const geo = ribbon(strip, t[1], lawnY + TRAIL_RISE[k], fine || k === 1, k === 1 ? trailFinish.get(t) ?? 0 : null);
+    if (geo) paths[k].push(geo);
   }
-  // Lamp: in front of the lawn but behind the city's own paving (driveways and the campus's walks, drawn over the lawn
-  // as if 6 cm up): the map's footpaths run a little off the surveyed walks, so where the two overlap the walk wins,
-  // and a paved path is the walks' own concrete, so it carries on from them seamlessly where the survey has none
-  addMerged(group, dirt, drawOver(overlay(0x8f7c5e), 0.03), 'TrailsDirt');
-  addMerged(group, paved, drawOver(overlay(0xa29e96), 0.03), 'TrailsPaved');
-  addMerged(group, asphalt, drawOver(overlay(0x55575a), 0.07), 'TrailsAsphalt');
+  const [paved, dirt, asphalt] = paths;
+  const mats = fine ? createTrailMaterials() : [overlay(0xa29e96), earthMaterial(cityUniforms.uRoadWetness, false), overlay(0x55575a)];
+  addMerged(group, dirt, drawOver(mats[1], TRAIL_PULL[1]), 'TrailsDirt');
+  addMerged(group, paved, drawOver(mats[0], TRAIL_PULL[0]), 'TrailsPaved');
+  addMerged(group, asphalt, drawOver(mats[2], TRAIL_PULL[2]), 'TrailsAsphalt');
 }
 
 export { buildGolf, buildTrails, layOutHoles };

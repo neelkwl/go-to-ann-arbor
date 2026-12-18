@@ -1,6 +1,5 @@
 import * as THREE from 'three/webgpu';
-import { color, float, mix, smoothstep } from 'three/tsl';
-import { cityUniforms } from './tsl-materials.js';
+import { landmarkGlass } from './landmark-glass.js';
 import { groundHeight } from './terrain.js';
 import { REAL_BUILDINGS } from './building-geodata.js';
 import { polygonContains } from './building-collision.js';
@@ -557,6 +556,11 @@ function michiganUnion(B, site) {
     band(-2, 1.25, 0.12, LIMESTONE_DARK);
     { const [u0, u1] = ext(0.12); K.wedge(E, u0, u1, Y(1.25), Y(1.5), 0, 0.12, LIMESTONE_DARK); }
     band(5.2, 5.7, 0.16);
+    if (E.L > 4) {
+      const [x, , z] = K.at(E, E.L / 2, .16);
+      B.signBands.push({ x, y: Y(5.45), z, nx: E.nx, nz: E.nz,
+        width: E.L - 1, continuous: true, light: true, height: .45, tolerance: 2.2 });
+    }
     band(18.2, 18.45, 0.1);
     band(18.45, 18.9, 0.22);
     // the parapet, its coping, and battlements along it
@@ -855,8 +859,9 @@ function burtonHands() {
   return hands;
 }
 
-function buildCampusLandmarks(group, colliders, sites) {
+function buildCampusLandmarks(group, colliders, sites, signBands = []) {
   const B = builder();
+  B.signBands = signBands;
   const built = [];
   DIALS.length = 0;
   for (const [name, make] of MODELS) {
@@ -901,14 +906,6 @@ function buildCampusLandmarks(group, colliders, sites) {
   const hands = burtonHands();
   if (hands) group.add(hands);
   return built;
-}
-
-// The hand-modeled landmarks' glass: dark by day, lit warm from inside at dusk and night as the survey buildings'
-// windows round them are (cityUniforms.uInteriorGlow)
-function landmarkGlass() {
-  const mat = new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: 0.15, metalness: 0.5, side: THREE.DoubleSide });
-  mat.emissiveNode = color(0xffcf8a).mul(mix(float(0.012), float(0.75), smoothstep(0.35, 1.3, cityUniforms.uInteriorGlow)));
-  return mat;
 }
 
 export { buildCampusLandmarks, builder, groundOf, strips, landmarkGlass };

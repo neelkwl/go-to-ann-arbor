@@ -1,4 +1,5 @@
 import { GEO } from './city-geodata.js';
+import { TRAILS, HIKING_PATHS } from './hiking-trails.js';
 import {
   ROADS,
   BLOCKS,
@@ -22,7 +23,8 @@ import { AIRPORT } from './airport-data.js';
 import { neighborhoods } from './districts.js';
 import { onAirfield } from './airport.js';
 import { TIER } from './device-tier.js';
-import { hot, BUTTON, STICK, TRIGGER, glyph, onInput, asset, log } from '../lamp-game.js';
+import { hot, BUTTON, STICK, TRIGGER, glyph, onInput, log } from '../lamp-game.js';
+import { asset } from './city-asset.js';
 
 // The city's street addresses (build-address-search.py), loaded the first time a search starts with a house number
 let addressBook = null;
@@ -88,6 +90,7 @@ const MAP = {
   streets: '#363f4b', // the town inside its edge: the roadway left between the blocks
   shore: '#4f5b6b',
   park: '#19301f',
+  hikingPath: '#c3ad79',
   fairway: '#21402a', // golf: fairways a shade brighter than the park, greens brighter still, bunkers sand
   green: '#2f5c3a',
   bunker: '#5d5640',
@@ -116,7 +119,7 @@ const MAP = {
 const MODELLED_LANDMARKS = ['Michigan Stadium'];
 // the murals' and sculptures' pins (art-places.js), smaller than the big landmarks' white ones
 // and the champion trees' (champion-trees.js) in leaf green
-const ART_PIN = { mural: '#ff8fc7', sculpture: '#ffcb05', tree: '#6fdc6a' };
+const ART_PIN = { dogpark: '#55dfbd', mural: '#ff8fc7', sculpture: '#ffcb05', tree: '#6fdc6a' };
 
 // Town (0), waterway (1) & neighborhood (2) names at their real places (world metres)
 const AREA_LABELS = [
@@ -296,6 +299,8 @@ function mapLayers() {
   L.bikeLanes = new TiledLayer(1000);
   L.bikeShared = new TiledLayer(1000);
   L.bikePaths = new TiledLayer(1000);
+  L.hikingPaths = new TiledLayer(500);
+  for (const t of HIKING_PATHS) L.hikingPaths.line(t.slice(2));
   const RG = GEO.roadGraph;
   if (RG) {
     const at = (i) => ({ x: RG.nodes[i * 2], z: RG.nodes[i * 2 + 1] });
@@ -307,7 +312,7 @@ function mapLayers() {
       (bike & 3 ? (bike & 112 ? L.bikeStrong : L.bikeLanes) : L.bikeShared).line(pts);
     }
   }
-  for (const t of GEO.trails || []) {
+  for (const t of TRAILS) {
     if (t[0] === 1 || t[0] === 4 || (t[0] === 0 && t[1] < 2.4)) continue; // dirt, steps, or a footpath
     const pts = [];
     for (let k = 2; k + 1 < t.length; k += 2) pts.push({ x: t[k], z: t[k + 1] });
@@ -464,7 +469,7 @@ class MapView {
 // Lamp: how big the big map's markers are drawn at a zoom (s pixels a metre): full size zoomed in to the streets,
 // down to a little over half zoomed out over the town, so they don't crowd it
 const iconScale = (s) => Math.max(0.55, Math.min(1, 0.5 + s * 0.8));
-// zoomed out over the whole town (under this many pixels a metre) every marker is only a small dot in its color
+// At city scale keep the activity icons and reduce ordinary landmarks to coloured dots.
 const DOTS_UNDER = 0.22;
 function drawDot(ctx, x, y, color, r = 2.6) {
   ctx.fillStyle = MAP.halo;
@@ -542,6 +547,83 @@ function drawFishSign(ctx, x, y, r) {
   ctx.beginPath(); ctx.moveTo(x - r * 0.28, y); ctx.lineTo(x - r * 0.68, y - r * 0.3); ctx.lineTo(x - r * 0.68, y + r * 0.3); ctx.closePath(); ctx.fill();
   ctx.fillStyle = '#1c7ed6';
   ctx.beginPath(); ctx.arc(x + r * 0.36, y - r * 0.06, Math.max(0.6, r * 0.07), 0, Math.PI * 2); ctx.fill();
+}
+
+// the hook game on Blank Slate's porch (hook-game.js): a red disc with a white hook and a ring hung on it
+function drawHookSign(ctx, x, y, r) {
+  ctx.fillStyle = MAP.halo;
+  ctx.beginPath(); ctx.arc(x, y, r + 1.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#e8405a';
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineCap = 'round';
+  ctx.lineWidth = Math.max(1, r * 0.16);
+  // the hook: a short shank from the top, curling up at its foot
+  ctx.beginPath(); ctx.moveTo(x - r * 0.08, y - r * 0.7); ctx.lineTo(x - r * 0.08, y - r * 0.28);
+  ctx.arc(x + r * 0.08, y - r * 0.28, r * 0.16, Math.PI, 0, true); ctx.lineTo(x + r * 0.24, y - r * 0.42); ctx.stroke();
+  // the ring, hanging from the curl
+  ctx.lineWidth = Math.max(1, r * 0.13);
+  ctx.beginPath(); ctx.arc(x + r * 0.04, y + r * 0.24, r * 0.34, 0, Math.PI * 2); ctx.stroke();
+  ctx.lineCap = 'butt';
+}
+
+function drawSledSign(ctx, x, y, r) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(r, r);
+  ctx.fillStyle = '#14668e';
+  ctx.strokeStyle = MAP.halo;
+  ctx.lineWidth = .23;
+  ctx.beginPath(); ctx.arc(0, 0, 1, 0, Math.PI * 2); ctx.stroke(); ctx.fill();
+  ctx.strokeStyle = 'white';
+  ctx.lineCap = 'round';
+  ctx.lineWidth = .15;
+  ctx.rotate(.36);
+  ctx.beginPath();
+  ctx.moveTo(-.67, .24); ctx.lineTo(.4, .24);
+  ctx.quadraticCurveTo(.8, .22, .64, -.18);
+  ctx.moveTo(-.56, -.23); ctx.lineTo(.32, -.23);
+  ctx.moveTo(-.32, .19); ctx.lineTo(-.32, -.2);
+  ctx.moveTo(.16, .19); ctx.lineTo(.16, -.2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawDogPark(ctx, x, y, r) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(r, r);
+  ctx.fillStyle = MAP.halo;
+  ctx.beginPath(); ctx.arc(0, 0, 1 + 1.5 / r, 0, 2 * Math.PI); ctx.fill();
+  ctx.fillStyle = '#106861';
+  ctx.beginPath(); ctx.arc(0, 0, 1, 0, 2 * Math.PI); ctx.fill();
+  ctx.fillStyle = '#fff';
+  for (let i = -1; i <= 1; i += 2) {
+    ctx.beginPath(); ctx.ellipse(i * .54, -.09, .135, .185, i * .44, 0, 2 * Math.PI); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(i * .2, -.41, .147, .211, i * .18, 0, 2 * Math.PI); ctx.fill();
+  }
+  ctx.beginPath(); ctx.moveTo(0, -.08);
+  ctx.bezierCurveTo(-.23, -.08, -.55, .33, -.44, .51);
+  ctx.bezierCurveTo(-.36, .66, -.14, .53, 0, .53);
+  ctx.bezierCurveTo(.14, .53, .36, .66, .44, .51);
+  ctx.bezierCurveTo(.55, .33, .23, -.08, 0, -.08);
+  ctx.fill();
+  ctx.restore();
+}
+
+// a hike's trailhead (city-config.js HIKES): a forest-green disc with a white pine of three tiers on its trunk
+function drawHikeSign(ctx, x, y, r) {
+  ctx.fillStyle = MAP.halo;
+  ctx.beginPath(); ctx.arc(x, y, r + 1.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#1f7a4d';
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(x - r * 0.08, y + r * 0.34, Math.max(1, r * 0.16), r * 0.34);
+  ctx.beginPath();
+  for (const [top, base, half] of [[-0.7, -0.18, 0.3], [-0.42, 0.1, 0.42], [-0.14, 0.38, 0.54]]) {
+    ctx.moveTo(x, y + r * top); ctx.lineTo(x + r * half, y + r * base); ctx.lineTo(x - r * half, y + r * base); ctx.closePath();
+  }
+  ctx.fill();
 }
 
 // Lamp: the cruiser chasing the player (main.js sets `pursuer` from traffic.js): a dot flashing red and blue in a dark ring
@@ -1048,7 +1130,15 @@ class CityMapSystem {
     this.renderFullMap();
   }
 
-  // The places the search knows: the landmarks and the Teleport menu's places (its buttons' names), made once
+  refreshPlaces() {
+    this.placeList = null;
+    this.miniCache = this.fullStaticView = null;
+    this.fullStaticKey = '';
+    if (this.searchHighlight) this.search(this.searchHighlight);
+    if (this.isFullMapOpen) this.renderFullMap();
+  }
+
+  // The places the search knows: the landmarks and the Teleport menu's places (its buttons' names)
   searchPlaceList() {
     if (!this.placeList) {
       const menu = [...document.querySelectorAll('[data-teleport]')].map((b) => ({ key: b.getAttribute('data-teleport'), name: b.querySelector('.pop-name')?.textContent?.trim() }));
@@ -1083,15 +1173,23 @@ class CityMapSystem {
   // Teleports to a point on the full map, clearing any GPS route (you're there)
   teleportAt(mx, my, w, h) {
     let wPos = this.clampToTown(this.screenToWorld(mx, my, w, h));
-    // a fishing spot's sign tapped: right onto the spot (main.js stands you there on foot, facing the water)
-    const r = 12 / this.viewZoom;
-    let spot = null, best = r;
+    // Resolve overlapping pins by distance. Hikes and sled rides have
+    // special arrival actions, shared with their Teleport menu buttons.
+    const mxW = this.viewCenterX + (mx - w * .5) / this.viewZoom, mzW = this.viewCenterZ + (my - h * .5) / this.viewZoom;
+    let spot = null, best = 12 / this.viewZoom;
     for (const l of LANDMARKS) {
-      if (l.art !== 'fish') continue;
-      const d = Math.hypot(l.x - (this.viewCenterX + (mx - w * 0.5) / this.viewZoom), l.z - (this.viewCenterZ + (my - h * 0.5) / this.viewZoom));
+      if (l.art !== 'fish' && l.art !== 'hook' && l.art !== 'hike' && l.art !== 'sled' && l.art !== 'dogpark') continue;
+      const d = Math.hypot(l.x - mxW, l.z - mzW);
       if (d < best) { best = d; spot = l; }
     }
     if (spot) wPos = { x: spot.x, z: spot.z };
+    const launch = (spot?.art === 'hike' || spot?.art === 'sled' || spot?.art === 'dogpark') && document.querySelector(`[data-teleport="${spot.id}"]`);
+    if (launch) {
+      this.waypoint = null;
+      launch.click();
+      this.renderFullMap();
+      return;
+    }
     this.waypoint = null;
     if (this.onTeleport) this.onTeleport(wPos.x, wPos.z);
     this.renderFullMap();
@@ -1228,8 +1326,9 @@ class CityMapSystem {
       // and starts empty next time, so a new search isn't typed onto the last one
       if (this.elSearchInput?.value) { this.elSearchInput.value = ''; this.search(''); }
       // and its two full-screen canvases give their memory back (made again on opening)
-      for (const c of [this.fullCanvas, this.fullStatic]) if (c) { c.width = 0; c.height = 0; }
+      for (const c of [this.fullCanvas, this.fullStatic, this.overviewPic]) if (c) { c.width = 0; c.height = 0; }
       this.fullStaticKey = '';
+      this.overviewKey = ''; // (the overview's picture too)
       this.fullStaticView = null;
     }
     this.showCursor(false);
@@ -1421,6 +1520,13 @@ class CityMapSystem {
 
     // 7b. On the big map always, on the radar while on the bike: the protected and buffered lanes (solid, stronger),
     // bike lanes (solid), shared lanes and signed routes (dashed) and the paved paths (thin)
+    // Follow the actual forks under the canopy on foot. The town-wide
+    // view keeps just the pine markers and the main cycling network.
+    if (isMinimap || s >= .28) {
+      ctx.strokeStyle = MAP.hikingPath;
+      ctx.lineWidth = Math.max(px(isMinimap ? 1.45 : 1.35), 1.6);
+      L.hikingPaths.each(v, (p) => ctx.stroke(p));
+    }
     if (!isMinimap || this.controllerManager?.activeMode === 'cyclist') {
       ctx.strokeStyle = MAP.bikePath;
       ctx.lineWidth = Math.max(px(1.4), 2.5);
@@ -1557,84 +1663,77 @@ class CityMapSystem {
       this.renderFullMap();
     } else {
       this.renderMinimap();
-      for (const r of this.radars || []) this.renderMinimap(r);
     }
   }
 
-  // The GPS route along the streets for a player at (x, z) (`r`: this map, or another player's radar): found again
-  // when the waypoint changes or the player has gone 15 m from where it was last found, from the player otherwise
-  routeFor(r, x, z) {
-    const c = r.route;
+  // The GPS route along the streets for the player at (x, z): found again when the waypoint changes or the player has
+  // gone 15 m from where it was last found, from the player otherwise
+  routeFor(x, z) {
+    const c = this.route;
     if (c && c.waypoint === this.waypoint && Math.hypot(x - c.x, z - c.z) < 15) {
       c.pts[0].x = x;
       c.pts[0].z = z;
       return c.pts;
     }
-    r.route = { waypoint: this.waypoint, x, z, pts: findRoute(x, z, this.waypoint.x, this.waypoint.z) };
-    return r.route.pts;
-  }
-
-  // Lamp: another player's radar (split screen, split-screen.js): its own canvas and street label, centred on their
-  // player and turned with their camera. Answers a function that takes it away.
-  addRadar(canvas, streetEl, controllerManager, cameraSystem) {
-    const r = { miniCanvas: canvas, miniCtx: canvas.getContext('2d'), elMiniStreet: streetEl, miniStreetText: '',
-      miniScale: RADAR_SCALE, miniCache: null, controllerManager, cameraSystem };
-    (this.radars ||= []).push(r);
-    return () => { this.radars = this.radars.filter((x) => x !== r); };
+    this.route = { waypoint: this.waypoint, x, z, pts: findRoute(x, z, this.waypoint.x, this.waypoint.z) };
+    return this.route.pts;
   }
 
   // =========================================================================
   // 1. LIVE MINIMAP (BOTTOM-LEFT HUD)
   // =========================================================================
-  // `r` is the radar: this map's own, or another player's (addRadar)
-  renderMinimap(r = this) {
-    if (!r.miniCtx || !r.miniCanvas) return;
+  renderMinimap() {
+    if (!this.miniCtx || !this.miniCanvas) return;
     // Nothing to draw while the radar is hidden (narrow screens, clean view)
     // (its size kept by a ResizeObserver where there is one, rather than read from the layout each frame, which made
     // the page lay itself out again mid-frame; a hidden radar is 0 by 0)
-    if (!r.miniSize) {
-      r.miniSize = { w: r.miniCanvas.clientWidth, h: r.miniCanvas.clientHeight, watched: typeof ResizeObserver === 'function' };
-      if (r.miniSize.watched) {
+    if (!this.miniSize) {
+      this.miniSize = { w: this.miniCanvas.clientWidth, h: this.miniCanvas.clientHeight, watched: typeof ResizeObserver === 'function' };
+      if (this.miniSize.watched) {
         new ResizeObserver(() => {
-          r.miniSize.w = r.miniCanvas.clientWidth;
-          r.miniSize.h = r.miniCanvas.clientHeight;
-        }).observe(r.miniCanvas);
+          this.miniSize.w = this.miniCanvas.clientWidth;
+          this.miniSize.h = this.miniCanvas.clientHeight;
+        }).observe(this.miniCanvas);
       }
     }
-    if (!r.miniSize.watched) {
-      r.miniSize.w = r.miniCanvas.offsetParent ? r.miniCanvas.clientWidth : 0;
-      r.miniSize.h = r.miniCanvas.clientHeight;
+    if (!this.miniSize.watched) {
+      this.miniSize.w = this.miniCanvas.offsetParent ? this.miniCanvas.clientWidth : 0;
+      this.miniSize.h = this.miniCanvas.clientHeight;
     }
-    if (!r.miniSize.w || !r.miniSize.h || document.body.classList.contains('hud-minimized')) return;
-    const ctx = r.miniCtx;
+    const ent = this.controllerManager.getActiveEntity();
+    const cockpit = this.controllerManager.viewInside && ent.cockpit;
+    if (!this.miniSize.w || !this.miniSize.h || document.body.classList.contains('hud-minimized')) {
+      if (cockpit) cockpit.radar(null);
+      return;
+    }
+    const ctx = this.miniCtx;
     // Radar size in CSS pixels, backed at the device pixel ratio (crisp street names on HiDPI screens)
-    const w = r.miniSize.w;
-    const h = r.miniSize.h;
+    const w = this.miniSize.w;
+    const h = this.miniSize.h;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
-    if (r.miniCanvas.width !== bw || r.miniCanvas.height !== bh) {
-      r.miniCanvas.width = bw;
-      r.miniCanvas.height = bh;
-      r.miniCache = null;
+    if (this.miniCanvas.width !== bw || this.miniCanvas.height !== bh) {
+      this.miniCanvas.width = bw;
+      this.miniCanvas.height = bh;
+      this.miniCache = null;
     }
 
-    const ent = r.controllerManager.getActiveEntity();
     const px = ent.position.x;
     const pz = ent.position.z;
     // Ground-level radar shows ~800 m of the city; it zooms out as the camera climbs (helicopter)
     const target = Math.max(0.05, RADAR_SCALE / (1 + Math.max(0, ent.position.y - groundHeight(ent.position.x, ent.position.z) - 25) / 180));
-    r.miniScale += (target - r.miniScale) * 0.08;
-    const scale = r.miniScale;
+    this.miniScale += (target - this.miniScale) * 0.08;
+    const scale = this.miniScale;
 
     // the street under the player, looked up four times a second
     const now = performance.now();
-    if (r.elMiniStreet && !(now < r.miniLabelAt)) {
-      r.miniLabelAt = now + 250;
+    if (this.elMiniStreet && !(now < this.miniLabelAt)) {
+      this.miniLabelAt = now + 250;
       const label = getLocationLabel(px, pz);
-      if (label !== r.miniStreetText) {
-        r.miniStreetText = label;
-        r.elMiniStreet.textContent = label;
+      if (label !== this.miniStreetText) {
+        this.miniStreetText = label;
+        this.elMiniStreet.textContent = label;
       }
     }
 
@@ -1642,13 +1741,13 @@ class CityMapSystem {
     // edge or the zoom drifts (or the buildings arrive)
     const fp = footprintLayers(this.allBlocks);
     const version = fp ? fp.version : 0;
-    const bikeView = r.controllerManager.activeMode === 'cyclist';
-    let c = r.miniCache;
+    const bikeView = this.controllerManager.activeMode === 'cyclist';
+    let c = this.miniCache;
     if (!c || c.version !== version || c.bike !== bikeView || Math.abs(scale / c.s - 1) > 0.12 ||
       Math.abs(px - c.cx) > w / c.s - w / (2 * scale) - 8 / scale ||
       Math.abs(pz - c.cz) > h / c.s - h / (2 * scale) - 8 / scale) {
       if (!c) {
-        c = r.miniCache = { canvas: document.createElement('canvas') };
+        c = this.miniCache = { canvas: document.createElement('canvas') };
         c.canvas.width = bw * 2;
         c.canvas.height = bh * 2;
         c.ctx = c.canvas.getContext('2d');
@@ -1697,7 +1796,7 @@ class CityMapSystem {
     if (this.waypoint) {
       const wx = toX(this.waypoint.x);
       const wy = toY(this.waypoint.z);
-      drawRoute(ctx, this.routeFor(r, px, pz), toX, toY, 3);
+      drawRoute(ctx, this.routeFor(px, pz), toX, toY, 3);
       drawWaypoint(ctx, wx, wy, 4.5);
     }
 
@@ -1709,6 +1808,10 @@ class CityMapSystem {
         if (lm.art === 'tree') { drawTreeSign(ctx, lx, ly, 5); continue; }
         if (lm.art === 'golf') { drawGolfSign(ctx, lx, ly, 6); continue; }
         if (lm.art === 'fish') { drawFishSign(ctx, lx, ly, 5); continue; }
+        if (lm.art === 'hook') { drawHookSign(ctx, lx, ly, 5); continue; }
+        if (lm.art === 'sled') { drawSledSign(ctx, lx, ly, 6); continue; }
+        if (lm.art === 'dogpark') { drawDogPark(ctx, lx, ly, 6); continue; }
+        if (lm.art === 'hike') { drawHikeSign(ctx, lx, ly, 6); continue; }
         const r = lm.art ? 0.7 : 1;
         ctx.fillStyle = MAP.halo;
         ctx.beginPath();
@@ -1741,17 +1844,17 @@ class CityMapSystem {
 
 
     // Camera FOV Cone & Player Arrow at center (0, 0)
-    const look = r.cameraSystem.currentLookAt, from = r.cameraSystem.currentPos;
+    const look = this.cameraSystem.currentLookAt, from = this.cameraSystem.currentPos;
     const camAngle = Math.atan2(look.x - from.x, look.z - from.z);
 
     ctx.save();
     ctx.rotate(-camAngle + Math.PI);
-    if (!r.miniGrad) {
-      r.miniGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, 58);
-      r.miniGrad.addColorStop(0, 'rgba(255, 255, 255, 0.3)');
-      r.miniGrad.addColorStop(1, 'rgba(255, 255, 255, 0.0)');
+    if (!this.miniGrad) {
+      this.miniGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, 58);
+      this.miniGrad.addColorStop(0, 'rgba(255, 255, 255, 0.3)');
+      this.miniGrad.addColorStop(1, 'rgba(255, 255, 255, 0.0)');
     }
-    ctx.fillStyle = r.miniGrad;
+    ctx.fillStyle = this.miniGrad;
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.arc(0, 0, 58, -Math.PI * 0.72, -Math.PI * 0.28);
@@ -1766,6 +1869,7 @@ class CityMapSystem {
     ctx.restore();
 
     ctx.restore();
+    if (cockpit) cockpit.radar(this.miniCanvas, now);
   }
 
   // =========================================================================
@@ -1848,7 +1952,7 @@ class CityMapSystem {
     if (this.waypoint) {
       const wx = toX(this.waypoint.x);
       const wy = toY(this.waypoint.z);
-      drawRoute(ctx, this.routeFor(this, ent.position.x, ent.position.z), toX, toY, 4);
+      drawRoute(ctx, this.routeFor(ent.position.x, ent.position.z), toX, toY, 4);
       drawWaypoint(ctx, wx, wy, 7);
     }
 
@@ -1999,15 +2103,17 @@ class CityMapSystem {
     const pins = [];
     // the big landmarks first, then the murals and sculptures, whose names show only once zoomed in
     // (the champion trees' badges show at every zoom, their names only zoomed in)
-    const ordered = [...LANDMARKS.filter((l) => !l.art), ...LANDMARKS.filter((l) => l.art && (s >= 0.6 || l.art === 'tree' || l.art === 'golf' || l.art === 'fish'))];
+    const ordered = [...LANDMARKS.filter((l) => !l.art), ...LANDMARKS.filter((l) => l.art && (s >= 0.6 || l.art === 'tree' || l.art === 'golf' || l.art === 'fish' || l.art === 'hook' || l.art === 'hike' || l.art === 'sled' || l.art === 'dogpark'))];
     for (const lm of ordered) {
       const lx = toX(lm.x);
       const ly = toY(lm.z);
       if (Math.abs(lx) > w * 0.48 || Math.abs(ly) > h * 0.48) continue;
       const labelW = this.textWidth(ctx, lm.short) + 6;
-      const box = [lx + 6, ly - 8, lx + 8 + labelW, ly + 7];
-      const showLabel = (s >= 0.6 || !lm.art || lm.art === 'golf') && !overlaps(placed, box);
-      placed.push([lx - 6, ly - 6, lx + 6, ly + 6]);
+      const pad = lm.art === 'sled' || lm.art === 'hike' || lm.art === 'dogpark' ? 10 : 6;
+      const box = [lx + pad, ly - 8, lx + pad + 2 + labelW, ly + 7];
+      // Name the outdoor activities as the player zooms in.
+      const showLabel = (s >= 0.6 || !lm.art || lm.art === 'golf' || ((lm.art === 'hike' || lm.art === 'sled' || lm.art === 'dogpark') && s >= DOTS_UNDER)) && !overlaps(placed, box);
+      placed.push([lx - pad, ly - pad, lx + pad, ly + pad]);
       if (showLabel) placed.push(box);
       pins.push({ lm, lx, ly, showLabel });
     }
@@ -2120,7 +2226,11 @@ class CityMapSystem {
       const r = (lm.art ? 0.7 : 1) * ik;
       if (lm.art === 'golf') drawGolfSign(ctx, lx, ly, 8 * ik); // at every zoom
       else if (lm.art === 'fish') drawFishSign(ctx, lx, ly, 7 * ik); // at every zoom, named once zoomed in
+      else if (lm.art === 'hook') drawHookSign(ctx, lx, ly, 7 * ik); // the same
+      else if (lm.art === 'sled') drawSledSign(ctx, lx, ly, Math.max(7.5, 9 * ik));
+      else if (lm.art === 'hike') drawHikeSign(ctx, lx, ly, Math.max(7.5, 9 * ik));
       else if (s < DOTS_UNDER) drawDot(ctx, lx, ly, lm.art === 'tree' ? '#43d17f' : ART_PIN[lm.art] || '#ffffff', lm.art ? 2.2 : 3);
+      else if (lm.art === 'dogpark') drawDogPark(ctx, lx, ly, Math.max(8, 9.5 * ik));
       else if (lm.art === 'tree') drawTreeSign(ctx, lx, ly, 7 * ik);
       else {
         ctx.fillStyle = MAP.halo;
@@ -2133,7 +2243,7 @@ class CityMapSystem {
         ctx.fill();
       }
       if (showLabel) {
-        const tx = lx + 3 + 6 * ik;
+        const tx = lx + (lm.art === 'hike' || lm.art === 'sled' || lm.art === 'dogpark' ? 12 : 3 + 6 * ik);
         ctx.lineWidth = 3;
         ctx.strokeStyle = MAP.halo;
         ctx.strokeText(lm.short, tx, ly + 4);

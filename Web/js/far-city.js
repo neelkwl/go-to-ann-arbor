@@ -151,7 +151,7 @@ function buildFarCity(scene, farRecords, houseStream) {
   if (!farRecords) return { group, update() {} };
 
   // the units: a detailed chunk of facades, or a square of houses
-  const units = []; // { chunk } | { key }
+  const units = []; // { chunk } | { key, x, z }
   const unitOf = new Map();
   const unitFor = (thing, make) => {
     let u = unitOf.get(thing);
@@ -231,7 +231,7 @@ function buildFarCity(scene, farRecords, houseStream) {
     for (const r of farRecords.houses || []) {
       const f = houseFarLook(r);
       if (!f || f.area < Math.max(25, L.house)) continue;
-      const unit = unitFor(f.key, () => ({ key: f.key }));
+      const unit = unitFor(f.key, () => ({ key: f.key, x: r.cx, z: r.cz }));
       const fb = f.box;
       const ground = r.ground ?? 0, minG = r.minGround ?? ground;
       const g = Math.max((ground + minG) / 2, ground - 0.7);
@@ -240,7 +240,9 @@ function buildFarCity(scene, farRecords, houseStream) {
       const roof = [...srgb(f.roof), 255];
       const t = tileOf(r.cx, r.cz);
       t.units.add(unit);
-      const ux = fb.ax, uz = fb.az, vx = -fb.az, vz = fb.ax, hl = fb.L / 2, hw = fb.W / 2;
+      // (the box turned a quarter where the LiDAR's ridge runs across it, so the ridge stays along u)
+      const ux = f.across ? -fb.az : fb.ax, uz = f.across ? fb.ax : fb.az, vx = -uz, vz = ux;
+      const hl = (f.across ? fb.W : fb.L) / 2, hw = (f.across ? fb.L : fb.W) / 2;
       const P = (u, v, y) => vert(t, fb.cx + ux * u + vx * v, y, fb.cz + uz * u + vz * v, wall, roof, unit, g, ridge);
       const c = [[-hl, -hw], [hl, -hw], [hl, hw], [-hl, hw]];
       const lo = c.map(([u, v]) => P(u, v, base)), hi = c.map(([u, v]) => P(u, v, eave));
@@ -252,10 +254,11 @@ function buildFarCity(scene, farRecords, houseStream) {
         tri(t, hi[i], lo[j], hi[j], hx, 0, hz);
       }
       if (f.rise > 0.05) {
-        // the ridge along the house's length, gable ends at its short sides
-        const r0 = P(-hl, 0, ridge), r1 = P(hl, 0, ridge);
-        tri(t, hi[0], hi[3], r0, -ux, 0, -uz);
-        tri(t, hi[1], hi[2], r1, ux, 0, uz);
+        // the ridge along the house's length, gable ends at its short sides (sloped back where it's hipped)
+        const rl = f.hip ? Math.max(0, hl - hw) : hl, ey = f.hip ? 1 : 0;
+        const r0 = P(-rl, 0, ridge), r1 = P(rl, 0, ridge);
+        tri(t, hi[0], hi[3], r0, -ux, ey, -uz);
+        tri(t, hi[1], hi[2], r1, ux, ey, uz);
         tri(t, hi[0], hi[1], r0, -vx, 1, -vz);
         tri(t, r0, hi[1], r1, -vx, 1, -vz);
         tri(t, hi[3], hi[2], r0, vx, 1, vz);
@@ -311,14 +314,20 @@ function buildFarCity(scene, farRecords, houseStream) {
     const d = (m.userData.cullDistance || 1600) * TIER.farCut + s.radius;
     return _s.distanceToSquared(cam) < d * d;
   };
-  function update(dt, cam) {
+  function update(dt, cam, arrived = false) {
     let changed = false;
-    const step = Math.min(1, Math.max(0, dt) / FADE);
+    // On a cut the player never saw the distant model. Drawing it over
+    // an already visible storefront just covers the glass with noise.
+    const step = arrived ? 1 : Math.min(1, Math.max(0, dt) / FADE);
     for (let u = 0; u < units.length; u++) {
       const unit = units[u];
       const shown = unit.chunk ? chunkShown(unit.chunk, cam) : built.has(unit.key);
       const was = fadeOf[u];
-      const now = shown ? Math.min(1, was + step) : 0;
+      // House cells can finish building a few frames after a teleport.
+      // One house is an adequate anchor for its 250 m square. A normal
+      // approach starts the fade much farther away at the stream radius.
+      const nearHouse = shown && !unit.chunk && !was && Math.abs(unit.x - cam.x) < 340 && Math.abs(unit.z - cam.z) < 340;
+      const now = nearHouse ? 1 : shown ? Math.min(1, was + step) : 0;
       if (now === was) continue;
       fadeOf[u] = now;
       const byte = Math.round(now * 255);

@@ -16,6 +16,8 @@
 # Run: .lamp/reference/venv/bin/python -I Assets/Tools/build-annarbor.py <app folder>
 import gzip, io, json, math, os, re, struct, sys, urllib.request
 import numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from packed_data import plain  # the game's packed files read as their plain formats (pack-map-data.mjs)
 import shapely
 import shapely.affinity
 import shapely.errors
@@ -1067,13 +1069,281 @@ def tidy(p):
     return p
 kept = [tidy(p) for i, p in enumerate(drive_parts) if i in joined or p.area > 150 or len(garage_tree.query(p, predicate='intersects'))]
 print(f'{len(kept)} of {len(drive_parts)} paved pieces kept')
+
+
+def written(p):
+    """A piece as it goes in GEO.driveways: its outline and the holes over a square metre, rounded"""
+    p = orient(p, -1.0)
+    return [flat(list(p.exterior.coords)[:-1])] + [flat(list(r.coords)[:-1]) for r in p.interiors if Polygon(r).area > 1]
+
+
+# How city-grid.js's yardGeometries dresses a paved piece, from its rings as written: 2 blacktop, 3 concrete, 4 pavers,
+# 5 the Diag's square stone (only needed for a piece the street cuts in two, below, whose fragments keep its look)
+FOOTBALL = [(-297.8, 2198.5, 85), (3833, -19.5, 85), (-2338.3, -2654, 85), (-428, 2205.5, 100)]  # football-fields.js
+DIAG_AT = (839.5, 300.5)  # diag-m.js
+
+
+def yard_look(rings):
+    f32 = lambda v: float(np.float32(v))
+    R = [[(f32(r[i]), f32(r[i + 1])) for i in range(0, len(r), 2)] for r in rings]
+    def shoelace(ring):
+        return sum(ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1] for i, j in zip(range(len(ring)), [len(ring) - 1] + list(range(len(ring) - 1))))
+    area = shoelace(R[0])
+    apron = len(R[0]) <= 5 and abs(area) / 2 < 40
+    edge, net = 0.0, abs(area)
+    for k, ring in enumerate(R):
+        edge += sum(math.hypot(ring[i][0] - ring[i - 1][0], ring[i][1] - ring[i - 1][1]) for i in range(len(ring)))
+        if k:
+            net -= abs(shoelace(ring))
+    mx = sum(x for x, _ in R[0]) / len(R[0])
+    mz = sum(z for _, z in R[0]) / len(R[0])
+    by_big_house = math.hypot(mx + 25, mz - 1545) < 450
+    campus = (-600 < mx < 1800 and -700 < mz < 1100) or (2300 < mx < 4300 and -2900 < mz < -1300)
+    inside = lambda ring, x, z: Polygon(ring).contains(Point(x, z))
+    diag = campus and len(R) > 1 and inside(R[0], *DIAG_AT) and not any(inside(r, *DIAG_AT) for r in R[1:])
+    a2 = abs(area) / 2
+    lot = len(R) > 1 and not diag and not by_big_house and (net / edge >= 4.5 and a2 > 800 or not campus and a2 > 3000)
+    big, web, wide = a2 > 120, len(R) > 1 and not lot, net / edge >= 7
+    h = math.sin(R[0][0][0] * 12.9898 + R[0][0][1] * 78.233) * 43758.5453
+    h -= math.floor(h)
+    asphalt = ((wide or lot or a2 > 800) and not web or (not web and h < 0.25)) if big else (not apron and h < 0.25)
+    stadium = web and any(math.hypot(mx - x, mz - z) < d for x, z, d in FOOTBALL)
+    if web and not stadium and a2 > 5000:
+        return 5 if diag else 4
+    return 2 if asphalt or stadium else 3
+
+
+# Kept off the street: the city's paving map draws a lot's paving on over the street beside it where the street runs
+# through private land (the ring road round Briarwood Mall, Hubbard St and Murfin Ave on North Campus), one sheet
+# from lot to lot across the asphalt, the curbs and the walks; the yards stand a few centimetres over the curb and the
+# sidewalk (ground-lifts.js), so it hid them and a car's or a bike's wheels sank into it. Each piece is cut back to the
+# ground behind the sidewalks of the blocks it lies on, and keeps only its crossings of the strip between: where its
+# paving crosses the tree lawn (the map leaves that grass where there's no way in), no wider than a lot's entrance,
+# it carries on over the sidewalk to the curb. A narrow drive that the map ran to the curb is one of those, and the
+# service lanes through a lot aren't streets here, so they keep their paving. Where a piece is cut into fragments,
+# each keeps the look the whole piece had (a lot's blacktop stays blacktop, however small the piece across the street).
+CROSSING = 20.0  # the widest way in across the tree lawn, along the curb
+block_polys = [Polygon(list(zip(b[0][0::2], b[0][1::2]))) for b in blocks]
+block_polys = [q if q.is_valid else q.buffer(0) for q in block_polys]
+block_tree = shapely.STRtree(block_polys)
+behind, strip_of = {}, {}
+def behind_walk(k):
+    if k not in behind:
+        q = block_polys[k]
+        inner = q.buffer(-SIDEWALK, join_style='mitre')
+        behind[k] = inner
+        strip_of[k] = (q.difference(inner), q.buffer(-TREE_LAWN[0], join_style='mitre').difference(q.buffer(-TREE_LAWN[1], join_style='mitre')))
+    return behind[k]
+cut_tree = shapely.STRtree([Point(c[0], c[1]) for c in curb_cuts])
+# OpenStreetMap's service drives (a lot's entrance, a driveway, the lanes round a mall), each half as wide as it's paved
+SERVICE_HALF = {'driveway': 1.8, 'parking_aisle': 3.0, 'drive-through': 2.0}
+service_lines = [(LineString(pts), SERVICE_HALF.get(w['tags'].get('service'), 3.5)) for w in ways  # service lines
+                 if w.get('tags', {}).get('highway') == 'service' and w['tags'].get('area') != 'yes'
+                 for pts in [way_pts(w)] if len(pts) >= 2]
+service_tree = shapely.STRtree([l for l, _ in service_lines])
+def parts_of_line(g):
+    return [g] if g.geom_type == 'LineString' else [c for c in getattr(g, 'geoms', []) if c.geom_type == 'LineString']
+
+# Gas stations' lots, paved from the pumps to the street: the city's paving map stops at the edge of a pump canopy (it
+# traces the canopy as a roof, and the paving under a roof isn't mapped), and often short of the shop wall and the
+# walk, so a station stood on grass between its pump islands and its shop. Each canopy of gas-stations.json
+# (build-gas-stations.py) gets its whole lot paved: OpenStreetMap's amenity=fuel area where it's mapped, else the city's
+# land use parcel the canopy stands on (cut to 14 m round the canopy where that's a supermarket's or a big lot's), and
+# 6 m round the canopy whatever the parcel lines say (the lanes past the pumps), carried on to the back of the sidewalk
+# where the street's right of way lies between. Less the station's other buildings, the parking lots (drawn on their
+# own), and what OpenStreetMap maps as grass, flower beds, gardens or woods on it: the real landscaping strips. Under
+# the canopy it's concrete (a pad 1.5 m wider than the canopy all round); the rest of the forecourt fills in round the
+# city's own paving there, which stays as it was, and takes the look of the biggest of those pieces (blacktop where
+# there are none). Where the lot reaches the walk, the crossings below carry it on to the curb as they do any lot's
+# paving. The city's own trees standing on a lot keep a 2 m square well of ground round the trunk, and no tree of the
+# canopy is scattered onto the paving. The stations' pieces go at the end of the list, after the aprons, so every other
+# piece keeps its place.
+GAS = os.path.join(ROOT, 'Web/data/gas-stations.json')
+station_looks = {}
+if os.path.exists(GAS):
+    _gs = json.load(open(GAS))['canopies']
+    _greens = {('landuse', 'grass'), ('landuse', 'flowerbed'), ('landuse', 'meadow'), ('landuse', 'forest'),
+               ('leisure', 'garden'), ('natural', 'wood'), ('natural', 'scrub'), ('natural', 'grassland')}
+    _plant, _fuel = [], []
+    for e in ways + rels:
+        t = e.get('tags', {})
+        planted = any((k, t.get(k)) in _greens for k in ('landuse', 'leisure', 'natural'))
+        if planted or t.get('amenity') == 'fuel':
+            g = area_of(e)
+            if g is not None:
+                (_plant if planted else _fuel).append(g)
+    _plant_tree = shapely.STRtree(_plant) if _plant else None
+    _lu = []
+    for f in json.load(open(os.path.join(REF, 'aa_landuse.geojson')))['features']:
+        g = f.get('geometry')
+        if g:
+            for p in (g['coordinates'] if g['type'] == 'MultiPolygon' else [g['coordinates']]):
+                rings = [[xz(lon, lat) for lon, lat, *_ in r] for r in p]
+                if len(rings[0]) >= 4:
+                    _lu.append(make_valid(Polygon(rings[0], [r for r in rings[1:] if len(r) >= 4])))
+    _lu_tree = shapely.STRtree(_lu)
+    _kept_tree = shapely.STRtree(kept)
+    _apron_tree = shapely.STRtree(aprons)
+    # the city's own trees on a lot keep a square of ground round their trunks, as a tree well in the paving
+    _wells = []
+    for f in json.load(open(os.path.join(REF, 'aa_trees.geojson')))['features']:
+        g, pr = f.get('geometry'), f['properties']
+        genus = (pr.get('COMMONGENUS') or '').lower()
+        if g and g['type'] == 'Point' and genus not in ('vacant', 'stump', '') and 'vacant' not in (pr.get('COMMONNAME') or '').lower():
+            _wells.append(Point(*xz(*g['coordinates'][:2])).buffer(1.0, cap_style='square'))
+    _well_tree = shapely.STRtree(_wells)
+    station_pieces, paved_m2 = [], 0.0
+    for i in range(0, len(_gs), 6):
+        x, z, a, L, W = _gs[i:i + 5]
+        ux, uz = math.cos(a), math.sin(a)
+        canopy = Polygon([(x + ux * L / 2 * s - uz * W / 2 * t, z + uz * L / 2 * s + ux * W / 2 * t)
+                          for s, t in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
+        own = [g for g in _fuel if g.intersects(canopy)]
+        on = [_lu[k] for k in _lu_tree.query(canopy.centroid) if _lu[k].contains(canopy.centroid)]
+        region = own[0] if own else on[0] if on else canopy.buffer(12, join_style='mitre')
+        if region.area > 6000:
+            region = region.intersection(canopy.buffer(14, join_style='mitre'))
+        region = unary_union([region, canopy.buffer(6, join_style='mitre')])
+        # on to the back of the walk, across the right of way, where no other parcel lies between
+        ks = block_tree.query(region)
+        inner = unary_union([behind_walk(k) for k in ks]) if len(ks) else Polygon()
+        reach = region.buffer(10, join_style='mitre').intersection(inner)
+        others = [_lu[k] for k in _lu_tree.query(reach) if not _lu[k].contains(canopy.centroid)]
+        if others:
+            reach = reach.difference(unary_union(others).buffer(-0.3))
+        lot = make_valid(unary_union([region.intersection(inner), reach]))
+        # less its shop and any other building (not the canopy the survey drew as one), the parking lots, the planting
+        hits = [k for k in bld_tree.query(lot) if bld_geoms[k].intersection(canopy).area < 0.5 * bld_geoms[k].area]
+        cut = [bld_geoms[k] for k in hits] + [parking[k] for k in park_tree.query(lot)]
+        if _plant_tree is not None:
+            cut += [_plant[k] for k in _plant_tree.query(lot)]
+        if cut:
+            lot = make_valid(lot.difference(unary_union(cut)))
+        if lot.is_empty:
+            continue
+        # round the city's own paving (and its aprons), which stays as it is
+        city = [kept[k] for k in _kept_tree.query(lot) if not kept[k].is_empty and kept[k].intersects(lot)]
+        city_look = yard_look(written(max(parts(max(city, key=lambda g: g.intersection(lot).area)),
+                                          key=lambda g: g.area))) if city else 2
+        city += [aprons[k] for k in _apron_tree.query(lot)] + [_wells[k] for k in _well_tree.query(lot)]
+        if city:
+            lot = make_valid(lot.difference(unary_union(city)))
+        # (less the slivers left along the city's edges)
+        lot = make_valid(lot.buffer(-0.4, join_style='mitre').buffer(0.4, join_style='mitre'))
+        pad = lot.intersection(canopy.buffer(1.5, join_style='mitre'))
+        for g, look in ((pad, 3), (lot.difference(canopy.buffer(1.5, join_style='mitre')), min(city_look, 3))):
+            for p in parts(make_valid(g.simplify(0.2))):
+                if p.area >= 6 and p.is_valid:
+                    station_pieces.append(p)
+                    station_looks[id(p)] = look
+                    paved_m2 += p.area
+    print(f'{len(_gs) // 6} gas stations paved: {paved_m2:,.0f} m2 in {len(station_pieces)} pieces')
+n_city = len(kept)
+kept = kept + (station_pieces if os.path.exists(GAS) else [])
+
+clipped, looks, cut_off, entrances, lot_cuts, lot_cells = [], {}, 0.0, 0, [], set()
+looks.update(station_looks)
+for p in kept:
+    if p.is_empty:
+        clipped.append(p)
+        continue
+    ks = block_tree.query(p)
+    inner = unary_union([behind_walk(k) for k in ks]) if len(ks) else Polygon()
+    if not inner.is_empty and inner.contains(p):
+        clipped.append(p)
+        continue
+    ring = unary_union([strip_of[k][0] for k in ks]) if len(ks) else Polygon()
+    lawn = unary_union([strip_of[k][1] for k in ks]) if len(ks) else Polygon()
+    keep = p.intersection(inner)
+    ways_in = []
+    for c in parts(p.intersection(lawn)):
+        r = c.minimum_rotated_rectangle
+        xs = list(r.exterior.coords)
+        long = max(math.dist(xs[0], xs[1]), math.dist(xs[1], xs[2])) if len(xs) >= 3 else 0
+        if c.area < 1.5:
+            continue
+        if long <= CROSSING:
+            ways_in.append(c.buffer(2.0, join_style='mitre'))
+            continue
+        # paving that runs along the tree lawn as well as across it: the drives the curb cuts above found reaching the
+        # curb through it still cross, as wide as their cut, straight in from the curb across the walk
+        for k in cut_tree.query(c.buffer(1.0)):
+            cx, cz, ux, uz, w = curb_cuts[k]
+            if c.distance(Point(cx, cz)) > 1.0:
+                continue
+            tx, tz = -uz, ux
+            d = SIDEWALK + 0.5
+            ways_in.append(Polygon([(cx + tx * w / 2 + ux * 0.5, cz + tz * w / 2 + uz * 0.5),
+                                    (cx - tx * w / 2 + ux * 0.5, cz - tz * w / 2 + uz * 0.5),
+                                    (cx - tx * w / 2 - ux * d, cz - tz * w / 2 - uz * d),
+                                    (cx + tx * w / 2 - ux * d, cz + tz * w / 2 - uz * d)]))
+    # and wherever one of the map's service drives runs in off the street across the walk, as wide as it's paved (where
+    # it crosses: not along it)
+    on_walk = p.intersection(ring)
+    if not on_walk.is_empty:
+        shapely.prepare(on_walk)
+        for k in service_tree.query(on_walk, predicate='intersects'):
+            line, half = service_lines[k]
+            for seg in parts_of_line(line.intersection(on_walk)):
+                if 0.5 < seg.length <= 3 * SIDEWALK:
+                    ways_in.append(seg.buffer(half, cap_style='flat').buffer(0.5, join_style='mitre'))
+                    # its mouth at the curb gets a curb cut, as a driveway's does (checked against the drawn paving below)
+                    e0, e1 = Point(seg.coords[0]), Point(seg.coords[-1])
+                    d0, d1 = (min(block_polys[k].exterior.distance(e) for k in ks) for e in (e0, e1))
+                    mouth, back = (e0, e1) if d0 < d1 else (e1, e0)
+                    cell = (round(mouth.x / 3), round(mouth.y / 3))
+                    if min(d0, d1) < 0.5 and not len(cut_tree.query(mouth.buffer(3.0))) and cell not in lot_cells:
+                        lot_cells.update((cell[0] + i, cell[1] + j) for i in (-1, 0, 1) for j in (-1, 0, 1))
+                        ux, uz = mouth.x - back.x, mouth.y - back.y
+                        ul = math.hypot(ux, uz) or 1.0
+                        lot_cuts.append([r1(mouth.x), r1(mouth.y), round(ux / ul, 3), round(uz / ul, 3), r1(min(8.0, 2 * half))])
+    if ways_in:
+        entrances += len(ways_in)
+        keep = unary_union([keep, p.intersection(ring).intersection(unary_union(ways_in))])
+    keep = make_valid(keep)
+    keep = unary_union([g for g in parts(keep) if g.area >= 0.5]) if not keep.is_empty else keep
+    cut_off += p.area - (keep.area if not keep.is_empty else 0)
+    if abs(p.area - (keep.area if not keep.is_empty else 0)) < 0.5:
+        clipped.append(p)
+        continue
+    pieces = [g for g in parts(keep) if g.area >= 6]
+    look = (station_looks.get(id(p)) or yard_look(written(max(parts(p), key=lambda g: g.area)))) if pieces else None
+    for g in pieces:
+        if yard_look(written(g)) != look:
+            looks[id(g)] = look
+    clipped.append(pieces)  # each fragment on its own, so its look is found by the fragment itself
+curb_cuts += lot_cuts
+print(f'yard paving kept off the street: {cut_off:,.0f} m2 cut, {entrances} ways in kept over the walks '
+      f'({len(lot_cuts)} lot entrances with a curb cut), {len(looks)} fragments keep their whole piece\'s look')
+station_kept = [g for c in clipped[n_city:] for g in (c if isinstance(c, list) else [c])]
+kept = [g for c in clipped[:n_city] for g in (c if isinstance(c, list) else [c])]
+# and an apron ends at its curb: one the join above ran out across a narrow street (three on Kipke Dr) stops there
+def on_blocks(a):
+    ks = block_tree.query(a)
+    land = unary_union([block_polys[k] for k in ks]) if len(ks) else Polygon()
+    return a if land.contains(a) else make_valid(a.intersection(land))
+aprons = [on_blocks(a) for a in aprons]
 driveways = []
-for p in kept + [a.difference(unary_union([bld_geoms[k] for k in bld_tree.query(a)])) if len(bld_tree.query(a)) else a for a in aprons]:
+driveway_looks = {}
+for p in kept + [a.difference(unary_union([bld_geoms[k] for k in bld_tree.query(a)])) if len(bld_tree.query(a)) else a for a in aprons] + station_kept:
+  look = looks.get(id(p))
   for p in parts(p):
     if p.area < 6:
         continue
-    p = orient(p, -1.0)
-    driveways.append([flat(list(p.exterior.coords)[:-1])] + [flat(list(r.coords)[:-1]) for r in p.interiors if Polygon(r).area > 1])
+    if look:
+        driveway_looks[len(driveways)] = look
+    driveways.append(written(p))
+# At Oakland and Arbor the red garage's mapped drive stops before the walk, and the two aprons southeast of it belong to
+# the next lot: its turn at the door is widened to stop at the inside edge of the sidewalk, and it carries on beyond it
+# to the curb, with its cut there (added after the cuts are checked, below), leaving the tree on the southeast side clear.
+# (yards.js did this to the drawn data while the survey's paving stayed as it was; it's done here so it stays put.)
+OAKLAND = [774.3, 973.6, 771.7, 970.2]
+oakland = [d for d in driveways if len(d[0]) == 62 and d[0][:4] == OAKLAND]
+if len(oakland) == 1:
+    oakland[0][0][-6:] = [776.04, 976.28, 782.37, 969.44, 780.61, 967.27]
+    driveways.append([[783.51, 968.52, 785.62, 966.81, 783.86, 964.64, 781.75, 966.35]])
+else:
+    print('the red garage\'s drive at Oakland and Arbor has changed in the map: its walk and apron need placing again')
 print(f'{len(driveways)} driveways & paved yards, {len(aprons)} aprons')
 # Each curb cut where its driveway really meets the curb, as wide as it is there: the pieces above were tidied and cut
 # by the buildings after the cuts were placed, so a cut is kept only where the drawn paving runs over the tree lawn to
@@ -1104,6 +1374,8 @@ for cx, cz, ux, uz, w in curb_cuts:
     m = (t0 + t1) / 2
     cuts.append([r1(cx + tx * m), r1(cz + tz * m), ux, uz, r1(max(2.4, t1 - t0))])
 print(f'{len(cuts)} of {len(curb_cuts)} curb cuts meet their driveway')
+if len(oakland) == 1:
+    cuts.append([784.93, 965.57, 0.77733, -0.62909, 2.8])  # the red garage's at Oakland and Arbor, above
 curb_cuts = cuts
 # A garage door on each wall of a house or garage that a paved piece at least a car wide runs up to
 garage_doors = []
@@ -1219,7 +1491,8 @@ pitch = unary_union([area_of(e) for e in ways if e.get('tags', {}).get('leisure'
 clear2 = keep_clear.union(pitch)
 # Where trees really are: the city's urban tree canopy (NaturalFeatures/MapServer/10, downloaded to canopy/p*.json),
 # filled with trunks about 7.5 m apart wherever it covers lawn, a park or woods, clear of buildings, roads, lots,
-# driveways, pitches and the street trees (which stand for the canopy over the curb)
+# driveways (a gas station's paved lot among them), pitches and the street trees (which stand for the canopy over the
+# curb)
 CAN = os.path.join(REF, 'canopy')
 canopy_polys = []
 for fn in sorted(glob.glob(os.path.join(CAN, 'p*.json'))):
@@ -1354,7 +1627,7 @@ shapely.prepare(ground)
 shapely.prepare(clear2)
 ok = shapely.contains_xy(ground, gx, gz) & ~shapely.contains_xy(clear2, gx, gz)
 on_drive = np.zeros(len(gx), bool)
-on_drive[np.unique(shapely.STRtree([d.buffer(1.0) for d in drive_parts]).query(pts, predicate='within')[0])] = True
+on_drive[np.unique(shapely.STRtree([d.buffer(1.0) for d in drive_parts + station_kept]).query(pts, predicate='within')[0])] = True
 ok &= ~on_drive
 st_cells = set()
 for sx, sz in street_trees:
@@ -1718,7 +1991,7 @@ print(f"{len(controls['signals']) // 2} traffic lights, {len(controls['stops']) 
 
 # --- Named places: OpenStreetMap's named shops, restaurants, cafes, bars and the like (poi/osm_pois.json, Overpass
 # nwr[shop|amenity|tourism|leisure][name], ODbL), each a sign over its storefront: on the wall of the building it's in
-# (or the nearest, within 18 m) that faces the street. GEO.signs = {names: [...], list: flat [x, z, heading (deg, the
+# (or the nearest, within 18 m) that faces the street or a parking lot (a shopping centre's: its lot). GEO.signs = {names: [...], list: flat [x, z, heading (deg, the
 # wall's outward normal, atan2(nx, nz)), width, height above ground, name index, category]} with categories 0 food,
 # 1 coffee & sweets, 2 bars, 3 shops, 4 services, 5 culture. And the city's building names (Bldg_Name), for the HUD as
 # you pass: GEO.places = {names, list: flat [x, z, radius, name index]}, one entry per building with a real name.
@@ -1736,6 +2009,11 @@ except FileNotFoundError:
 bldg_geoms = [b['geom'] for b in buildings]
 bldg_tree = shapely.STRtree(bldg_geoms)
 road_tree = shapely.STRtree(surface)
+# A shopping centre's and a strip mall's shops face their parking lot, not the street: a wall looking onto a lot (the
+# lots as `parking` has them, surface lots) is as much a storefront as one looking onto a street, and on a shopping
+# centre or big box (a low commercial building over 1,500 m2, as buildings.js's facade 15 is) the lot's side is
+# preferred, its shops' signs over their own bays along it, near each one's own point.
+lot_tree = shapely.STRtree(parking) if parking else None
 taken = {}  # (building, edge) -> [(s0, s1)] along the edge
 for e in pois:
     t = e.get('tags', {})
@@ -1766,7 +2044,9 @@ for e in pois:
     b = buildings[bi]
     if b['kind'] == 1 and b['height'] < 6:
         continue  # a house: a home business, no storefront
-    best = None
+    # (out past downtown, Kerrytown and the campus, whose big blocks front their streets and back onto the lots)
+    mall = b['kind'] == 2 and b['geom'].area > 1500 and b['height'] < 17 and math.hypot(px, pz) > 1500
+    best, cands = None, []
     for poly in parts(b['geom']):
         ring = list(orient(poly, 1.0).exterior.coords)
         for k in range(len(ring) - 1):
@@ -1782,28 +2062,59 @@ for e in pois:
             probe = Point(mx + nx * 6, mz + nz * 6)
             ri = road_tree.query_nearest(probe)
             dr = surface[ri[0]].distance(probe) if len(ri) else 99
-            if dr > 22:
+            li = lot_tree.query_nearest(probe) if lot_tree is not None else []
+            dl = parking[li[0]].distance(probe) if len(li) else 99
+            if min(dr, dl) > 22:
                 continue
             # along the edge, as near the place's point as fits
             sproj = max(0.0, min(L, (px - x0) * ux + (pz - z0) * uz))
             dp = math.hypot(x0 + ux * sproj - px, z0 + uz * sproj - pz)
-            score = dr + 0.35 * dp
+            # (a shopping centre's wall onto its lot wins over its walls onto the street; any other building's wall onto
+            # a lot only where none of its walls faces a street, so downtown's back walls onto the lots keep none)
+            score = ((dl if dl < 4 else dl + 12) if mall else dr if dr <= 22 else dl + 30) + 0.35 * dp
+            cands.append((score, k, x0, z0, ux, uz, nx, nz, L, sproj, dl, (dr if dr <= 22 else 99) + 0.35 * dp))
             if best is None or score < best[0]:
                 best = (score, k, x0, z0, ux, uz, nx, nz, L, sproj)
     if best is None:
         continue
+
+    def fit(k, L, sproj, w, both):
+        s0 = max(0.3, min(L - 0.3 - w, sproj - w / 2))
+        used = taken.setdefault((bi, k), [])
+        a = s0
+        for a0, a1 in sorted(used):
+            if a < a1 + 0.4 and a + w > a0 - 0.4:
+                a = a1 + 0.4
+        if a + w <= L - 0.3:
+            return a
+        if not both:
+            return None
+        # (a shopping centre's: or along to the left of the signs in the way)
+        a = s0
+        for a0, a1 in sorted(used, reverse=True):
+            if a < a1 + 0.4 and a + w > a0 - 0.4:
+                a = a0 - 0.4 - w
+        return a if a >= 0.3 else None
+
     _, k, x0, z0, ux, uz, nx, nz, L, sproj = best
     w = min(L - 0.6, max(2.4, 0.42 * len(name) + 0.8), 7.5)
     if w < 2.2:
         continue
-    s0 = max(0.3, min(L - 0.3 - w, sproj - w / 2))
-    used = taken.setdefault((bi, k), [])
-    for a0, a1 in sorted(used):
-        if s0 < a1 + 0.4 and s0 + w > a0 - 0.4:
-            s0 = a1 + 0.4
-    if s0 + w > L - 0.3:
+    s0 = fit(k, L, sproj, w, mall)
+    if s0 is None and mall:
+        # a shopping centre's lot front full where it's nearest: its next nearest wall onto the lot
+        # (and failing that its wall onto the street, as any building's)
+        for c in sorted(cands)[1:] + sorted((c for c in cands if c[11] < 99), key=lambda c: c[11]):
+            if c[10] >= 4 and c[11] >= 99:
+                continue
+            w = min(c[8] - 0.6, max(2.4, 0.42 * len(name) + 0.8), 7.5)
+            s0 = fit(c[1], c[8], c[9], w, True) if w >= 2.2 else None
+            if s0 is not None:
+                k, x0, z0, ux, uz, nx, nz, L, sproj = c[1:10]
+                break
+    if s0 is None:
         continue
-    used.append((s0, s0 + w))
+    taken[(bi, k)].append((s0, s0 + w))
     sm = s0 + w / 2
     if name not in sign_name_id:
         sign_name_id[name] = len(sign_names)
@@ -1859,6 +2170,7 @@ GEO = {
     'playgrounds': playgrounds,
     'lawns': lawns,
     'driveways': driveways,
+    'drivewayLooks': {str(k): v for k, v in driveway_looks.items()},
     'garageDoors': garage_doors,
     'landmarks': landmarks,
 }
@@ -2007,7 +2319,7 @@ def ease(t):
 
 
 dig = ease((dist(~wet, 9) - 0.5) / 7.5) * wet
-eb = gzip.open(os.path.join(OUT_DATA, 'elevation.bin.gz')).read()
+eb = plain(os.path.join(OUT_DATA, 'elevation.bin.gz'))
 ex0, ez0, estep, ecols, erows, _ = struct.unpack('<6f', eb[4:28])
 ecols, erows = int(ecols), int(erows)
 E = np.frombuffer(eb, '<u2', ecols * erows, 28).reshape(erows, ecols) / 100.0 + struct.unpack('<f', eb[24:28])[0]

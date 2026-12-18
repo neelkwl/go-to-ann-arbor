@@ -1,17 +1,21 @@
 import * as THREE from 'three/webgpu';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { asset, log } from '../lamp-game.js';
+import { log } from '../lamp-game.js';
+import { HIKES, alongPath } from './city-config.js';
 import { groundHeight, groundTilt, riverDepth } from './terrain.js';
 import { GEO as CITY } from './city-geodata.js';
 import { MOTO_SPECS } from './motorcycles.js';
 import { createContactShadowMaterial } from './tsl-materials.js';
 import { createVehicleHeadlight, placeVehicleHeadlight } from './vehicle-lights.js';
 import { dumpTruckGeo, TRUCK_WHEELS } from './road-work.js';
+import { outfitBuses } from './bus-finish.js';
+import { DRIVER, busDriver, fleetNumber } from './bus-layout.js';
 import { BUS_SPEC, BUS_PAINT, buildLoftedBusBodyGeometry, buildBusSignGeometry, buildBusWheelGeo, createBusWheelMaterial, createLoftedBusMaterial } from './bus.js';
 import {
   ROLLBACK, rollbackCab, rollbackGeo, rollbackSpots, piece, box, cyl, rod, merge, lofted, truckTyre, SHINE, PAINT, GLOSS,
   rigMaterial, tinted, setTint, towStep, wrap
 } from './trailers.js';
+import { TIER, XBOX } from './device-tier.js';
 
 // Lamp: three vehicles of their own, parked about the town to be found and driven off (as the road work's machines
 // are, controllers.js `specials`, main.js):
@@ -23,7 +27,7 @@ import {
 //   does (`towStep`); G stopped sets it down, held it lets it go at any speed (`liftStep`, main.js). At the curb too.
 // - a long-travel trail buggy: a tube cage and bucket seats on knobby tyres whose arms and coilovers are seen working
 //   over curbs, roots and landings (`buggyStep`), barely slowed by snow (controllers.js `allTerrain`), thrown high off
-//   the mountain bike trails' tabletops and set down softly. At the trailheads (data/mtb-trails.json).
+//   the mountain bike trails' tabletops and set down softly. At the hikes' trailheads (city-config.js HIKES).
 // - and a city bus or a Blue Bus, taken out of traffic from beside its driver's door (traffic.js driveBus): bus.js's
 //   bus, heavy and slow to get going, long in its turns. None parked about: one is only left standing where the player
 //   got out of it, and a new game clears it away.
@@ -58,7 +62,9 @@ const PAINTS = {
 };
 const DK = 0x26282a, CH = 0xdfe2e5, STEEL = 0x55595d, AMBER = 0xf09018, RED = 0xb3141b, LAMP = 0xf3efe0, GL = 0x1b2329;
 // a box with its edges and corners rounded (radius `r`)
-const rbox = (w, h, d, r, hex, x, y, z, rx, ry, rz, opt) => piece(new RoundedBoxGeometry(w, h, d, 3, Math.min(r, w / 2, h / 2, d / 2) * 0.999), hex, x, y, z, rx, ry, rz, opt);
+// (on a phone, not the Xbox, two segments round each edge and fewer round a tyre: still rounded, about half the corners)
+const LIGHT = TIER.name === 'phone' && !XBOX;
+const rbox = (w, h, d, r, hex, x, y, z, rx, ry, rz, opt) => piece(new RoundedBoxGeometry(w, h, d, LIGHT ? 2 : 3, Math.min(r, w / 2, h / 2, d / 2) * 0.999), hex, x, y, z, rx, ry, rz, opt);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The snowplow: what's added to the dump truck (its frame, facing +z, its bumper's face at z 4.75)
@@ -222,7 +228,7 @@ function knobbyGeo(side) {
     const a = -Math.PI / 2 + (i / 14) * Math.PI;
     prof.push(new THREE.Vector2(r * 0.6 + (r * 0.36) * (0.82 + 0.18 * Math.cos(a)), (w / 2) * Math.sin(a)));
   }
-  parts.push(piece(new THREE.LatheGeometry(prof, 28).rotateZ(Math.PI / 2), 0x18191a));
+  parts.push(piece(new THREE.LatheGeometry(prof, LIGHT ? 18 : 28).rotateZ(Math.PI / 2), 0x18191a));
   const N = 22;
   for (let k = 0; k < N; k++) {
     const a = (k / N) * Math.PI * 2;
@@ -376,7 +382,7 @@ const paintBus = (state, hex) => {
 };
 // its body and signs on `body`, its wheels on `wheelsTo` (each in a pivot of its own, to steer, when `wheels` is
 // given for them); its busState
-function busParts(hex, body, wheelsTo = body, wheels = null) {
+function busParts(hex, body, wheelsTo = body, wheels = null, number = 0) {
   const S = BUS_SPEC, state = new THREE.InstancedBufferAttribute(new Float32Array(4), 4);
   paintBus(state, hex);
   // (one of its own, sharing the model's vertices: only its state is its own)
@@ -392,6 +398,9 @@ function busParts(hex, body, wheelsTo = body, wheels = null) {
   shell.castShadow = shell.receiveShadow = true;
   const signs = new THREE.InstancedMesh(own(GEO.busSigns ??= buildBusSignGeometry()), busSignMaterial(), 1);
   body.add(shell, signs);
+  const coach = outfitBuses(body, 1);
+  coach.state.setW(0, (wheels ? 1 : -1) * (number || fleetNumber(hex === BUS_PAINT.um)));
+  body.userData.busMotion = coach.state;
   const wm = createBusWheelMaterial();
   for (const sx of [-1, 1]) for (const z of [S.wheelZ, -S.wheelZ]) {
     const tire = new THREE.Mesh(GEO[`bw${sx}`] ??= buildBusWheelGeo(sx), wm);
@@ -465,10 +474,14 @@ function createSpecialEntity(look, root, reuseLights, roadWorkMat) {
     if (kind === 'wrecker') lightbar = { lit: add(tinted(GEO.wbLit ??= beaconGeo(true, R.roof + 0.07, (R.cabBack + R.cabFront) / 2 - 0.2, 1.7), 0xffffff), new THREE.MeshBasicNodeMaterial({ vertexColors: true })),
       dark: add(tinted(GEO.wbDark ??= beaconGeo(false, R.roof + 0.07, (R.cabBack + R.cabFront) / 2 - 0.2, 1.7), 0xffffff)), top: R.roof + 0.2, z: (R.cabBack + R.cabFront) / 2 - 0.2 };
   } else if (kind === 'bus') {
-    const state = busParts(hex, chassisPivot, root, wheels);
+    const state = busParts(hex, chassisPivot, root, wheels, look.style);
     lamp = { headlight: BUS_SPEC.headlight, zFront: BUS_SPEC.zFront };
     // (its brake lamps lit from the driving as a car's are, controllers.js updateCar: busStep)
-    extra = { busState: state, carState: { value: new THREE.Vector4() } };
+    const seat = new THREE.Group();
+    seat.position.set(DRIVER.x, DRIVER.y, DRIVER.z);
+    chassisPivot.add(seat);
+    extra = { busState: state, carState: { value: new THREE.Vector4() },
+      cab: { seat, pose: busDriver(), motion: chassisPivot.userData.busMotion } };
   } else {
     add(tinted(GEO.buggy ??= buggyGeo(), hex));
     const B = BUGGY, arms = [];
@@ -545,6 +558,12 @@ function stepSpecial(c, dt, cm) {
 }
 // The bus's brake lamps: lit braking or standing, as traffic.js lights a bus's
 function busStep(c) {
+  const m = c.cab.motion;
+  const turn = Math.fround(-c.steerAngle * 4.7), mph = Math.fround(c.speed * 2.237);
+  if (m.getY(0) !== turn || m.getZ(0) !== mph) {
+    m.setXYZ(0, 0, turn, mph);
+    m.needsUpdate = true;
+  }
   const a = c.busState.array, on = c.carState.value.x || Math.abs(c.speed) < 0.3 ? 1 : 0;
   if (a[0] !== on) { a[0] = on; c.busState.needsUpdate = true; }
 }
@@ -597,6 +616,7 @@ function bladeShove(c, p, cm) {
     // (where the blade scrapes it, at the blade's foot over whatever the plow's on: the sparks are placed over the
     // ground there, traffic.js)
     const sx = px - nx * rN * 0.8, sz = pz - nz * rN * 0.8;
+    parked.shake?.(p, hard, sx, sz);
     c.lastCollisionSpark = { x: sx, y: c.position.y + 0.35 - groundHeight(sx, sz), z: sz, nx: -nx, nz: -nz, speed: Math.min(18, 3 + hard) };
     if (!p._plowed) { p._plowed = true; log(`[plow] shoved a parked ${p.kind} aside at ${(v * 2.237).toFixed(0)} mph`); }
   }
@@ -629,9 +649,9 @@ function poseLifted(c, t, cm, dt) {
   const ys = Math.sin(t.tr.yaw), yc = Math.cos(t.tr.yaw), back = t.overhang;
   const mx = hx - ys * back, mz = hz - yc * back;
   const ground = (x, z) => cm.getGroundHeight(x, z, 'car', c.position.y + 1.5);
-  const g = ground(t.tr.ax, t.tr.az), gl = ground(hx, hz), up = c.position.y + LIFT.pivotY + c.liftUp * LIFT.liftY + 0.1;
+  const g = ground(t.tr.ax, t.tr.az), gl = ground(hx, hz), lu = c.liftUp ?? 0, up = c.position.y + LIFT.pivotY + lu * LIFT.liftY + 0.1;
   // (the cradled end's tyres' feet: on the ground under the lift until it's up, then as high as the cradle)
-  const foot = gl + Math.max(0, up - t.wheelR - gl) * c.liftUp;
+  const foot = gl + Math.max(0, up - t.wheelR - gl) * lu;
   const pitch = Math.atan2(foot - g, t.L);
   const was = t.mesh.position, px = was.x, pz = was.z;
   t.mesh.position.set(mx, foot + (g - foot) * back / t.L, mz);
@@ -738,8 +758,9 @@ const _up = new THREE.Vector3(), _dir = new THREE.Vector3();
 // ---------------------------------------------------------------------------------------------------------------------
 // Parked about the town, to be found: plows and wreckers at the curb of the main streets, buggies at the trailheads
 // ---------------------------------------------------------------------------------------------------------------------
-// (`keep`: the posts along the curbs and the blocks shut for road work, trailers.js rollbackSpots, the posts and trees
-// kept clear of at the trailheads too)
+// (`keep`: the posts along the curbs and the blocks shut for road work, trailers.js rollbackSpots, the posts kept clear
+// of at the trailheads too; `keep.trees`, every tree's [x, z, crown] (street-details.js canopy), whose trunks the
+// buggies keep off: the streamed trees' trunks aren't in `solids` yet)
 async function buildSpecialVehicles(group, nearTrack = null, solids = [], avoid = [], keep = null) {
   group.name = 'SpecialVehicles';
   const parkedGeo = {};
@@ -770,6 +791,22 @@ async function buildSpecialVehicles(group, nearTrack = null, solids = [], avoid 
     for (const w of TRUCK_WHEELS) parts.push(plowWheelGeo(!!w.front, Math.sign(w.x), w.x, 0.54, w.z));
     return merge(parts);
   })();
+  // A parked one's body: its kind's shape shared, its paint one instance's tint (the rigs' material reads it per
+  // instance, as traffic's do) rather than a colour for each of its corners
+  const PAINT_C = new THREE.Color();
+  const parkedBody = (geo, hex) => {
+    const g = new THREE.BufferGeometry();
+    for (const [k, a] of Object.entries(geo.attributes)) if (k !== 'tint') g.setAttribute(k, a);
+    if (geo.index) g.setIndex(geo.index);
+    if (!geo.boundingSphere) geo.computeBoundingSphere();
+    g.boundingSphere = geo.boundingSphere;
+    PAINT_C.setHex(hex);
+    g.setAttribute('tint', new THREE.InstancedBufferAttribute(new Float32Array([PAINT_C.r, PAINT_C.g, PAINT_C.b]), 3));
+    const m = new THREE.InstancedMesh(g, rigMaterial(), 1);
+    m.setMatrixAt(0, new THREE.Matrix4());
+    m.boundingSphere = geo.boundingSphere.clone();
+    return m;
+  };
   let dumpMat = plowMaterial(null);
   const parked = [], colliders = [];
   let held = null; // (the one the player's in)
@@ -792,7 +829,7 @@ async function buildSpecialVehicles(group, nearTrack = null, solids = [], avoid 
     const g = new THREE.Group();
     if (kind === 'bus') g.userData.busState = busParts(hex, g);
     else {
-      const body = new THREE.Mesh(tinted(staticGeo(kind), hex), rigMaterial());
+      const body = parkedBody(staticGeo(kind), hex);
       body.castShadow = body.receiveShadow = true;
       g.add(body);
     }
@@ -861,32 +898,34 @@ async function buildSpecialVehicles(group, nearTrack = null, solids = [], avoid 
     const kind = k % 7 < 3 ? 'snowplow' : 'wrecker';
     place(kind, s.x, s.z, s.yaw, PAINTS[kind][k % PAINTS[kind].length]);
   });
-  // the buggies: at the trailheads of the mountain bike trails, off to the side of the trail facing along it
-  try {
-    const data = JSON.parse(new TextDecoder().decode(await asset('data/mtb-trails.json')));
-    const heads = [];
-    for (const t of data?.trails || []) {
-      if (t.length < 7) continue;
-      const x0 = t[1], z0 = t[2], x1 = t[3], z1 = t[4], L = Math.hypot(x1 - x0, z1 - z0) || 1;
-      let len = 0;
-      for (let i = 3; i + 1 < t.length; i += 2) len += Math.hypot(t[i] - t[i - 2], t[i + 1] - t[i - 1]);
-      const tx = (x1 - x0) / L, tz = (z1 - z0) / L;
-      heads.push({ x0, z0, tx, tz, yaw: Math.atan2(tx, tz), len, scale: t[0] });
+  // the buggies: one at each hike's trailhead (city-config.js HIKES), a little along the trail from where you arrive and
+  // at its edge, facing along it, so it's in view as you get there: the Arb's burnt orange, the rest in the other
+  // paints in turn
+  const trees = keep?.trees || null, trailPaints = PAINTS.buggy.filter((hex) => hex !== 0xd3601d);
+  HIKES.forEach((h, k) => {
+    // (the trees about the trailhead, once)
+    const near = [];
+    for (let i = 0; trees && i < trees.length; i += 3) {
+      if (Math.abs(trees[i] - h.x) < 70 && Math.abs(trees[i + 1] - h.z) < 70) near.push(trees[i], trees[i + 1]);
     }
-    heads.sort((a, b) => b.len * (1 + b.scale) - a.len * (1 + a.scale));
-    const chosen = [];
-    for (const h of heads) {
-      if (chosen.length >= 5) break;
-      if (!chosen.every((o) => Math.hypot(o.x - h.x0, o.z - h.z0) > 400)) continue;
-      // beside the trail a few metres in, on whichever side (or further along) is clear of the trees, the road and
-      // the water
-      for (const [a, s] of [[3, 3.2], [3, -3.2], [7, 3.2], [7, -3.2], [11, 3.6], [11, -3.6]]) {
-        const x = h.x0 + h.tx * a + h.tz * s, z = h.z0 + h.tz * a - h.tx * s;
-        if (clearFor(x, z, h.yaw)) { chosen.push({ x, z, yaw: h.yaw }); break; }
+    // clear of every trunk by a metre past its sides and tail, and for a few metres ahead, so it drives straight off
+    const offTrees = (x, z, yaw) => {
+      const sn = Math.sin(yaw), cs = Math.cos(yaw);
+      for (let i = 0; i < near.length; i += 2) {
+        const dx = near[i] - x, dz = near[i + 1] - z, along = dx * sn + dz * cs;
+        if (along > -3.2 && along < 10 && Math.abs(dx * cs - dz * sn) < 2.1) return false;
       }
+      return true;
+    };
+    for (const ahead of [16, 13, 19, 22, 11, 25]) for (const side of [2.4, -2.4, 3.2, -3.2]) {
+      const p = alongPath(h.path, h.at + ahead), yaw = Math.atan2(p.tx, p.tz);
+      const x = p.x + p.tz * side, z = p.z - p.tx * side;
+      if (!clearFor(x, z, yaw) || !offTrees(x, z, yaw)) continue;
+      place('buggy', x, z, yaw, k === 0 ? 0xd3601d : trailPaints[(k - 1) % trailPaints.length]);
+      return;
     }
-    chosen.forEach((h, k) => place('buggy', h.x, h.z, h.yaw, PAINTS.buggy[k % PAINTS.buggy.length]));
-  } catch (error) { log(`[specials] no trailheads: ${error}`); }
+    log(`[specials] no room for a trail buggy at ${h.name}`);
+  });
   log(`[specials] ${parked.filter((v) => v.kind === 'snowplow').length} snowplows and ${parked.filter((v) => v.kind === 'wrecker').length} tow trucks at the curb, ${parked.filter((v) => v.kind === 'buggy').length} trail buggies at the trailheads`);
 
   return {
@@ -922,7 +961,7 @@ async function buildSpecialVehicles(group, nearTrack = null, solids = [], avoid 
       if (held && held !== v && held.gone && held.home) stand(held, ...held.home);
       held = v;
       hide(v);
-      return { kind: v.kind, hex: v.hex };
+      return { kind: v.kind, hex: v.hex, style: v.style ?? 0 };
     },
     // left: stood where the player got out (the one they took, moved there: never another made, nor a copy left behind)
     leave(look, x, z, yaw) {
@@ -938,6 +977,12 @@ async function buildSpecialVehicles(group, nearTrack = null, solids = [], avoid 
         }
         stand(v, x, z, yaw);
       } else v = place(look.kind, x, z, yaw, look.hex ?? PAINTS[look.kind][0], look.kind !== 'bus');
+      if (v.kind === 'bus') {
+        v.style = look.style || fleetNumber(v.hex === BUS_PAINT.um);
+        const m = v.group.userData.busMotion;
+        m.setW(0, -v.style);
+        m.needsUpdate = true;
+      }
       return [v.collider];
     },
     // a reloaded game whose player was in one: the one of that kind (and paint) nearest them is the one they're in,
@@ -972,7 +1017,9 @@ async function buildSpecialVehicles(group, nearTrack = null, solids = [], avoid 
 // The tow truck's G: what it would do now (main.js detachBoat, the hints): lift the car backed up to its lift, set down
 // the one it has; null with nothing to do
 function liftAction(c, cm) {
-  if (c.lifted) return Math.abs(c.speed) <= 4 ? { does: 'lower' } : null;
+  // (not in the moment after it's lifted: a second G in that moment, a key's repeat or one press sent twice, set it
+  // straight back down, and it seemed never to have been lifted at all)
+  if (c.lifted) return Math.abs(c.speed) <= 4 && performance.now() - c.lifted.at > 600 ? { does: 'lower' } : null;
   if (Math.abs(c.speed) > 4 || !cm.parkedCars) return null;
   const sn = Math.sin(c.heading), cs = Math.cos(c.heading), reach = LIFT.pivotZ - LIFT.reach - 0.3;
   const hx = c.position.x + sn * reach, hz = c.position.z + cs * reach;
@@ -1007,7 +1054,7 @@ function liftCar(c, cm, act) {
   cm.parkedCars.take(p, null);
   // (its box to traffic, which stops short of it: main.js stillBodies)
   const body = { position: root.position, heading: yaw, boxW: p.halfW ?? 0.95, boxL: half };
-  c.lifted = { look, mesh: root, entity, tr, L, overhang: half * 0.82, wheelR: 0.33, hx, hz, end: act.end, yaw, body, px: tr.ax, pz: tr.az, lastYaw: tr.yaw };
+  c.lifted = { look, mesh: root, entity, tr, L, overhang: half * 0.82, wheelR: 0.33, hx, hz, end: act.end, yaw, body, px: tr.ax, pz: tr.az, lastYaw: tr.yaw, at: performance.now() };
   // (drawn where it stands from the first frame, not where it was made)
   root.position.set(hx - Math.sin(tr.yaw) * half * 0.82, p.g + (p.y || 0), hz - Math.cos(tr.yaw) * half * 0.82);
   poseLifted(c, c.lifted, cm, 0);
@@ -1020,7 +1067,13 @@ function lowerCar(c, cm, sling = false) {
   c.lifted = null;
   dropLifted(t);
   const ys = Math.sin(t.tr.yaw), yc = Math.cos(t.tr.yaw);
-  const mx = t.hx - ys * t.overhang, mz = t.hz - yc * t.overhang;
+  let mx = t.hx - ys * t.overhang, mz = t.hz - yc * t.overhang;
+  // clear of the truck's own box behind it, which the cradle reaches into: set down in it, the car was shoved out from
+  // under the truck at once, fast enough to be gone up the street
+  const sn = Math.sin(c.heading), cs = Math.cos(c.heading), half = t.body.boxL;
+  const endX = mx + ys * half, endZ = mz + yc * half;
+  const past = (endX - c.position.x) * sn + (endZ - c.position.z) * cs - ((c.axles?.centerZ || 0) - (c.boxL ?? 0) - 0.3);
+  if (past > 0) { mx -= sn * past; mz -= cs * past; }
   // (lifted by its front, the car faces the truck; by its back, away from it)
   const yaw = t.end > 0 ? t.tr.yaw : t.tr.yaw + Math.PI;
   // (on a bridge's deck or a parking structure's, there: its height over the ground under it)
@@ -1059,10 +1112,12 @@ function* specialsToPrepare() {
 // materials are kept, cached by kind and shared: cars.js createLoftedCarMaterial)
 function dropLifted(t) {
   t.mesh.removeFromParent();
-  t.mesh.traverse((o) => { if (o.isMesh) o.geometry?.dispose(); });
+  // (and the materials made for it alone, its shadow's and its plate's: controllers.js carOwn)
+  t.mesh.traverse((o) => { if (o.isMesh) { o.geometry?.dispose(); if (o.material?.userData?.carOwned) o.material.dispose(); } });
 }
 
 export {
   SPECIALS, SPECIAL_HANDLING, SPECIAL_REVERSE, createSpecialEntity, stepSpecial, buildSpecialVehicles,
-  liftAction, liftCar, lowerCar, liftStep, reseatLift, bladeShove, specialsToPrepare, plowGeo, wreckerGeo, buggyGeo, knobbyGeo
+  liftAction, liftCar, lowerCar, liftStep, reseatLift, bladeShove, specialsToPrepare, plowGeo, wreckerGeo, buggyGeo, knobbyGeo,
+  BLADE
 };

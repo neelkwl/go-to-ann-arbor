@@ -1,5 +1,6 @@
-import { setControlRate } from './audio-synthesis.js';
-import { XBOX } from './device-tier.js';
+import { asset } from './city-asset.js';
+import { dogVoice, setControlRate } from './audio-synthesis.js';
+import { XBOX, TIER } from './device-tier.js';
 
 const TAU = Math.PI * 2;
 const finite = (value, fallback = 0) => Number.isFinite(value) ? value : fallback;
@@ -218,6 +219,19 @@ function crashBody(ctx, seed) {
   }, 0.7);
 }
 
+// A pressurised tyre hitting concrete. A short low ring under a
+// broader slap from the contact patch, made once on the first landing.
+function bmxTyre(ctx) {
+  const random = randomSource(1657);
+  let rubber = 0;
+  const k = 1 - Math.exp(-TAU * 920 / ctx.sampleRate);
+  return makeBuffer(ctx, .16, (t) => {
+    rubber += (random() * 2 - 1 - rubber) * k;
+    const ring = Math.sin(TAU * (91 * t + .86 * (1 - Math.exp(-63 * t))));
+    return ring * Math.exp(-39 * t) * .32 + rubber * Math.exp(-64 * t);
+  }, .42);
+}
+
 function crashMetal(ctx, seed) {
   const random = randomSource(seed);
   const creases = Array.from({ length: 10 }, () => ({
@@ -382,6 +396,18 @@ function door(ctx) {
   }, 0.6);
 }
 
+// A small spring catch and the shackle knocking against the frame.
+function bikeLock(ctx) {
+  const random = randomSource(119);
+  return makeBuffer(ctx, .205, (t) => {
+    const hit = t - .061, noise = random() * 2 - 1;
+    const click = (noise * .62 + .38 * Math.sin(TAU * 3200 * t)) * Math.exp(-t * 312);
+    if (hit < 0) return click;
+    return click + (noise * .73 + .5 * Math.sin(TAU * 587 * hit)) * Math.exp(-hit * 142)
+      + (.24 * Math.sin(TAU * 1582 * hit) + .14 * Math.sin(TAU * 2528 * hit)) * Math.exp(-hit * 49);
+  });
+}
+
 // A bus's stop chime (main.js, as the ridden bus pulls in at a stop): two soft sine tones, high then lower, each with
 // a quiet octave over it, dying away like a struck bar
 function busChime(ctx) {
@@ -393,6 +419,32 @@ function busChime(ctx) {
 const ANIMAL_RATE = 24000;
 
 // A voiced call: harmonics of f0 shaped by two formants, so it sounds like a throat and a bill rather than a whistle
+// Two rising/falling notes for "come here", a single softer one for
+// bringing the ball back. Share the little felt/rubber impulse across
+// throw, ground contact and catch instead of a separate bank of samples.
+function dogCall(ctx, good) {
+  const rate = 24000, random = randomSource(831);
+  let phase = 0;
+  return makeBuffer(ctx, good ? .29 : .71, t => {
+    const next = !good && t >= .28;
+    const x = next ? t - .28 : t, duration = good ? .24 : next ? .37 : .177;
+    if (x > duration) return 0;
+    const u = x / duration, arc = Math.sin(Math.PI*u);
+    const f = (good ? 1395 + u*230 : next ? 1630 - 410*u : 1390 + 343*u) + 154*arc + 19*Math.sin(58*t);
+    phase += TAU*f/rate;
+    return arc**.65*(Math.sin(phase) + .06*Math.sin(phase*2) + .048*(random()-.5));
+  }, .48, rate);
+}
+
+function tennisImpulse(ctx) {
+  const random = randomSource(872);
+  let dull = 0;
+  return makeBuffer(ctx, .138, t => {
+    dull += (2*random()-1-dull)*.48;
+    return Math.sin(TAU*t*(253 - 507*t))*Math.exp(-t*43) + 2*dull*Math.exp(-t*85);
+  }, .69, 24000);
+}
+
 function voiced(phase, f0, f1, f2, width, harmonics = 18) {
   let v = 0;
   for (let n = 1; n <= harmonics; n++) {
@@ -590,6 +642,48 @@ function clang(ctx, seed) {
     const hit = Math.exp(-t / 0.03);
     return ring * (1 - Math.exp(-t * 900)) + thump * hit * 5 + noise * hit * 0.25;
   }, 0.6, ANIMAL_RATE);
+}
+
+// A parking meter or pay station knocked off its base by a car (parking-meters.js): a small steel housing struck, a
+// bright clank ringing briefly in its higher modes, then the coins inside spilling and tinkling on the pavement, each a
+// few quick pings as it bounces and settles (`coins` false: a meter hit again where it lies, already emptied)
+function meterClang(ctx, seed, coins) {
+  const random = randomSource(seed);
+  const rate = ANIMAL_RATE;
+  const modes = [[310, 0.22, 0.7], [487, 0.3, 1], [742, 0.24, 0.8], [1130, 0.18, 0.6], [1690, 0.13, 0.45], [2470, 0.09, 0.32],
+    [3560, 0.06, 0.2], [5100, 0.04, 0.12]].map(([f, d, g]) => ({ w: TAU * f * (0.95 + random() * 0.1), d: d * (0.85 + random() * 0.3), g, p: random() * TAU }));
+  // each coin: when it lands, its two ringing partials, how many times it bounces
+  const pings = [];
+  if (coins) {
+    const n = 14 + Math.floor(random() * 8);
+    for (let i = 0; i < n; i++) {
+      let at = 0.12 + random() * 0.55, hard = 0.5 + random() * 0.5;
+      const f = 3600 + random() * 4200, f2 = f * (1.48 + random() * 0.12);
+      const bounces = 1 + Math.floor(random() * 4);
+      for (let b = 0; b < bounces; b++) {
+        pings.push({ at, w: TAU * f, w2: TAU * f2, g: hard, d: 0.035 + random() * 0.05, p: random() * TAU });
+        at += 0.05 + random() * 0.12 * (1 - b * 0.2);
+        hard *= 0.45;
+      }
+    }
+  }
+  const co = 1 - Math.exp(-TAU * 900 / rate);
+  let thump = 0;
+  return makeBuffer(ctx, coins ? 1.5 : 0.9, (t) => {
+    const noise = random() * 2 - 1;
+    thump += (noise - thump) * co;
+    let ring = 0;
+    for (const m of modes) ring += Math.sin(m.w * t + m.p) * Math.exp(-t / m.d) * m.g;
+    const hit = Math.exp(-t / 0.012);
+    let tink = 0;
+    for (const c of pings) {
+      const u = t - c.at;
+      if (u < 0 || u > c.d * 6) continue;
+      const env = Math.exp(-u / c.d) * Math.min(1, u * 4000);
+      tink += (Math.sin(c.w * u + c.p) + 0.6 * Math.sin(c.w2 * u)) * env * c.g;
+    }
+    return ring * (1 - Math.exp(-t * 2500)) + thump * hit * 3 + noise * hit * 0.4 + tink * 0.28;
+  }, 0.6, rate);
 }
 
 // A playground swing's chain creaking on its hook at the top bar as the seat turns at the end of its arc
@@ -805,12 +899,14 @@ export function createEventResources(ctx, resources) {
     animals: {}
   };
   lazy(out, 'trainHorn', () => trainHorn(ctx));
+  lazy(out, 'bmxTyre', () => bmxTyre(ctx));
   lazy(out.crashes, 'body', () => Array.from({ length: 3 }, (_, i) => crashBody(ctx, i + 301)));
   lazy(out.crashes, 'metal', () => Array.from({ length: 3 }, (_, i) => crashMetal(ctx, i + 401)));
   lazy(out.crashes, 'debris', () => Array.from({ length: 3 }, (_, i) => crashDebris(ctx, i + 501)));
   lazy(out, 'splashes', () => Array.from({ length: 4 }, (_, i) => splash(ctx, i + 701)));
   lazy(out, 'paddles', () => Array.from({ length: 5 }, (_, i) => paddleStroke(ctx, i + 751)));
   lazy(out, 'door', () => door(ctx));
+  lazy(out, 'bikeLock', () => bikeLock(ctx));
   lazy(out, 'busChime', () => busChime(ctx));
   lazy(out, 'clang', () => [clang(ctx, 1701), clang(ctx, 1702)]);
   lazy(out, 'backup', () => backupBeep(ctx));
@@ -823,7 +919,13 @@ export function createEventResources(ctx, resources) {
   lazy(out, 'arc', () => [arcPop(ctx, 2501), arcPop(ctx, 2502), arcPop(ctx, 2503)]);
   lazy(out, 'vent', () => ventHiss(ctx, 2601));
   lazy(out, 'fence', () => [fenceCrack(ctx, 2701), fenceCrack(ctx, 2702)]);
+  lazy(out, 'meter', () => ({ full: [meterClang(ctx, 2801, true), meterClang(ctx, 2802, true)], empty: [meterClang(ctx, 2811, false), meterClang(ctx, 2812, false)] }));
   const animals = {
+    bark: () => [makeBuffer(ctx, .355, dogVoice(24000, 3801), .81, 24000),
+                 makeBuffer(ctx, .32, dogVoice(24000, 3802), .82, 24000)],
+    whistle: () => dogCall(ctx, false),
+    praise: () => dogCall(ctx, true),
+    tennis: () => tennisImpulse(ctx),
     chatter: () => [chatter(ctx, 1301), chatter(ctx, 1302)],
     quack: () => [quack(ctx, 1401), quack(ctx, 1402)],
     honk: () => [honk(ctx, 1501), honk(ctx, 1502)],
@@ -838,11 +940,27 @@ export function createEventResources(ctx, resources) {
   for (const kind in animals) lazy(out.animals, kind, animals[kind]);
   // (not the old train horn: the railroad's own horns are rail-sounds.js's, and it's made only if ever asked for)
   const warm = [(o) => o.crashes.body, (o) => o.door, (o) => o.splashes, (o) => o.crashes.metal,
-    (o) => o.crashes.debris, ...(XBOX ? [] : [(o) => o.animals.chatter, (o) => o.animals.snort])];
+    (o) => o.crashes.debris, ...(XBOX || TIER.name === 'phone' ? [] : [(o) => o.animals.chatter, (o) => o.animals.snort])];
   const idle = globalThis.requestIdleCallback ? (f) => requestIdleCallback(f, { timeout: 3000 }) : (f) => setTimeout(f, 80);
   const next = () => { if (warm.length) { warm.shift()(out); idle(next); } };
   idle(next);
   return out;
+}
+
+// Nine trimmed CC0 takes, three per size, padded to equal lengths in one
+// local mono file (credits.json). Split after decode so the device sample
+// rate doesn't matter. The existing synthesized voice covers unavailable audio.
+export async function loadDogBarks(ctx, resources) {
+  const bytes = await asset('assets/dog-barks.wav');
+  const recording = await ctx.decodeAudioData(bytes);
+  const wave = recording.getChannelData(0), n = Math.floor(wave.length/9);
+  const takes = [];
+  for (let i = 0; i < 9; i++) {
+    const take = ctx.createBuffer(1,n,recording.sampleRate);
+    take.getChannelData(0).set(wave.subarray(i*n,i*n+n));
+    takes.push(take);
+  }
+  resources.barks = { takes, last: new Int8Array(32).fill(-1) };
 }
 
 export function playEvent(ctx, resources, kind, output, options = {}) {
@@ -851,7 +969,8 @@ export function playEvent(ctx, resources, kind, output, options = {}) {
   const intensity = clamp(finite(options.intensity, 1));
   const levels = { pop: 0.5, footstep: 0.22, talk: 0.065, shout: 0.2, horn: 0.23, trainhorn: 0.5, signal: 0.13, crash: 0.35, splash: 0.5, paddle: 0.42, plunge: 0.9, door: 0.45, buschime: 0.22, thud: 0.5,
     chatter: 0.22, quack: 0.3, honk: 0.4, hiss: 0.22, wingbeat: 0.3, hawk: 0.32, clang: 0.55, creak: 0.3, whup: 0.6, flick: 0.42, backup: 0.5, snort: 0.4,
-    coo: 0.22, caw: 0.36, chirp: 0.16, scrape: 0.42, arc: 0.6, vent: 0.38, fence: 0.5 };
+    coo: 0.22, caw: 0.36, chirp: 0.16, scrape: 0.42, arc: 0.6, vent: 0.38, fence: 0.5, meter: 0.5, bikeLock: .41,
+    bark: .46, whistle: .18, praise: .13, bounce: .26, toss: .12, catch: .18 };
   if (!Object.hasOwn(levels, kind) || intensity === 0) return { endTime: start, dispose() {} };
   const gain = ctx.createGain();
   gain.gain.value = intensity * levels[kind];
@@ -955,14 +1074,40 @@ export function playEvent(ctx, resources, kind, output, options = {}) {
     play(resources.splashes[(v + 1) % n], start + 0.02, 0.62 + random() * 0.08, 0.8);
     play(resources.splashes[(v + 2) % n], start + 0.05, 1.05 + random() * 0.1, 0.5 * intensity);
     for (let i = 0; i < 5; i++) play(resources.splashes[(v + i) % n], start + 0.45 + i * 0.09 + random() * 0.08, 1.5 + random() * 0.5, 0.18 * intensity);
+  } else if (kind === 'thud' && options.bmx) {
+    // Back wheel first, then a lighter tap as the fork settles.
+    play(resources.bmxTyre, start, .94 + random() * .08);
+    play(resources.bmxTyre, start + .044 + random() * .026, 1.13, .61);
   } else if (kind === 'thud') {
     // a body against the car: the crash's dull chassis thump, lower and without the metal
     const variant = Math.floor(random() * resources.crashes.body.length);
     play(resources.crashes.body[variant], start, 0.62 + random() * 0.1, 1);
   } else if (kind === 'door') {
     play(resources.door, start, 0.95 + random() * 0.1);
+  } else if (kind === 'bikeLock') {
+    play(resources.bikeLock, start, .96 + random() * .08);
   } else if (kind === 'buschime') {
     play(resources.busChime, start, 1);
+  } else if (kind === 'bark') {
+    const size = clamp(finite(options.size, .91), .5, 1);
+    if (resources.barks) {
+      const { takes, last } = resources.barks;
+      const breed = options.breed ?? 0;
+      const first = size < .68 ? 0 : size < .87 ? 3 : 6;
+      // Keep a dog's timbre consistent. Never repeat its previous take.
+      let i = first + Math.floor(random()*3);
+      if (last[breed] === i) i = first + (i-first+1+(random()<.5 ? 1 : 0))%3;
+      last[breed] = i;
+      const reference = first === 0 ? .59 : first === 3 ? .77 : .92;
+      const pitch = 1 + (reference-size)*.53 + ((breed*7)%17-8)*.004;
+      play(takes[i],start,pitch + (random()-.5)*.046,.94 + random()*.1);
+    } else {
+      play(resources.animals.bark[random() < .5 ? 0 : 1],start,1 + (.9-size)*.53);
+    }
+  } else if (kind === 'whistle' || kind === 'praise') {
+    play(resources.animals[kind], start, .97 + .06*random());
+  } else if (kind === 'bounce' || kind === 'catch' || kind === 'toss') {
+    play(resources.animals.tennis, start, (kind === 'catch' ? .66 : kind === 'toss' ? 1.65 : .96) + .082*random());
   } else if (kind === 'chatter' || kind === 'quack' || kind === 'honk') {
     const set = resources.animals[kind], buffer = set[Math.floor(random() * set.length)];
     const pitch = 0.92 + random() * 0.16;
@@ -982,6 +1127,10 @@ export function playEvent(ctx, resources, kind, output, options = {}) {
   } else if (kind === 'arc') {
     const set = resources.arc;
     play(set[Math.floor(random() * set.length)], start, 0.92 + random() * 0.16);
+  } else if (kind === 'meter') {
+    // intensity above 0.5: knocked off with its coins spilling; at or below, the empty one landing or hit again
+    const set = intensity > 0.5 ? resources.meter.full : resources.meter.empty;
+    play(set[Math.floor(random() * set.length)], start, 0.94 + random() * 0.12);
   } else if (kind === 'vent') {
     play(resources.vent, start, 0.95 + random() * 0.1);
   } else if (kind === 'fence') {

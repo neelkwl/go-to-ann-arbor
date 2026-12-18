@@ -98,13 +98,15 @@ function rankSearch(text, places, labels) {
  * menu name to it; each keeps the menu key it arrives by
  */
 function searchPlaces(landmarks, menu = [], locations = {}) {
-  const places = landmarks.map((l) => ({ names: [l.name, l.short], x: l.x, z: l.z, tree: l.art === 'tree', art: l.art, key: locations[l.id] ? l.id : null }));
+  // (a sledding hill is shown by its park's name, but found as "… sledding", so a plain park search keeps its entrance)
+  const places = landmarks.map((l) => ({ names: l.art === 'sled' ? [l.name + ' sledding'] : [l.name, l.short], x: l.x, z: l.z, tree: l.art === 'tree', art: l.art, key: locations[l.id] ? l.id : null }));
   const byKey = new Map(places.map((p, i) => [landmarks[i].id, p]));
   for (const { key, name } of menu) {
     const loc = locations[key];
     if (!loc || !name) continue;
     const p = byKey.get(key);
-    if (p) { if (!p.names.includes(name)) p.names.push(name); continue; }
+    // The sled menu repeats park names. Leave a plain park search at its regular entrance.
+    if (p) { if (p.art !== 'sled' && !p.names.includes(name)) p.names.push(name); continue; }
     const added = { names: [name], x: loc.x, z: loc.z, key };
     byKey.set(key, added);
     places.push(added);

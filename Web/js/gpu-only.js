@@ -12,12 +12,15 @@ const pending = new Map();
 // bytes of each buffer let go, still held on the GPU (memory-report.js counts them there)
 const freed = new WeakMap();
 let freedTotal = 0;
+// (set by main.js on a phone: see releaseUploaded)
+let keepUndrawn = false;
+export function keepUndrawnArrays(on) { keepUndrawn = on; }
 
 // Lamp: a geometry drawn as separate triangles (each with its own three corners, as merged boxes and extrusions are) made
 // to share the corners that are the same in every attribute, with an index: a flat-shaded box's 36 corners become 24,
 // a smooth surface's far fewer. Hashed on the attributes' bits in a table of its own (no strings), so it's quick.
 // Answers the new geometry, or null where it isn't worth it (or can't be: an index already, not all plain floats).
-function compactVertices(g) {
+export function compactVertices(g) {
   if (g.index || Object.keys(g.morphAttributes || {}).length) return null;
   const names = Object.keys(g.attributes), attrs = names.map((k) => g.attributes[k]);
   if (!attrs.length || attrs.some((a) => a.isInterleavedBufferAttribute || a.isInstancedBufferAttribute || !(a.array instanceof Float32Array) || a.array.length !== a.count * a.itemSize)) return null;
@@ -120,8 +123,10 @@ export function releaseUploaded(renderer) {
   for (const [a, wait] of pending) {
     let data = backend.data?.get(a);
     if (!data || (data.buffer === undefined && data.bufferGPU === undefined)) {
-      // not drawn yet (out of sight since it was built): after a while it goes up to the GPU anyway, a few MB a round
-      if (++wait.rounds < 4 || sent > 8388608 || !renderer._attributes) continue;
+      // not drawn yet (out of sight since it was built): after a while it goes up to the GPU anyway, a few MB a round.
+      // Not where the GPU's memory is the page's own (a phone): there it would only move the copy over, and hold a GPU
+      // buffer the renderer never set up for a far square that may never be drawn (and so never let go with it)
+      if (keepUndrawn || ++wait.rounds < 4 || sent > 8388608 || !renderer._attributes) continue;
       renderer._attributes.update(a, wait.index ? 2 : 1);
       sent += a.array.byteLength;
       data = backend.data.get(a);

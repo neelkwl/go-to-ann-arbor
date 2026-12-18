@@ -1,5 +1,7 @@
+import { stepSuspension, treeStrike } from './car-suspension.js';
 import { BIKE_OFF_DV, carBikeGroup, bikeOnCar } from './car-bikes.js';
-import { carCargoGroup } from './car-cargo.js';
+import { driverMaterials, outfitCar } from './cockpit.js';
+import { carCargoGroup, stepCarried, carriedLeft } from './car-cargo.js';
 import { carDecorGroup, TREE_OFF_DV } from './holidays.js';
 import { createBoatWake } from './boat-wake.js';
 import * as THREE from 'three/webgpu';
@@ -45,14 +47,14 @@ import { b2bTop } from './b2b-trail.js';
 import { islandTop, islandAt } from './roundabouts.js';
 import { groundHeight, groundTilt, nearestWater, riverDepth, riverFlow, stadiumGround, waterLevel, footbridgeTop, riverbedHeight, deckTop } from './terrain.js';
 import { WATER_RIPPLES, waterDisturb } from './tsl-materials.js';
-import { cascadeCurrent, cascadeDepth, cascadeWaveLift, inCascades, onWeirRocks, pondDraw } from './cascades.js';
+import { ARGO, cascadeCurrent, cascadeDepth, cascadePutIn, cascadeWaveLift, inCascades, onWeirRocks, pondDraw } from './cascades.js';
 import { polygonContact, polygonContains } from './building-collision.js';
 import { onAirfield, buildStairTruck, buildGroundVehicle, GROUND, GROUND_KINDS, PAVE } from './airport.js';
 import { pierPush } from './river.js';
 import { pedalBoatGeometry } from './gallup-livery.js';
 import { FEEL, OPEN_BOATS, buildOpenBoat } from './player-boats.js';
 import { vehicleContact, resolveVehicleContact } from './vehicle-physics.js';
-import { STADIUM, bowlSurface, carSurface, onStands, radiiAt } from './stadium-shape.js';
+import { STADIUM, stadiumTread, bowlSurface, carSurface, onStands, radiiAt } from './stadium-shape.js';
 import { hot, log, rumble } from '../lamp-game.js';
 import { createNosFlames } from './nos-flame.js';
 import { roadCondition, surfaceAt, SURFACE } from './road-feel.js';
@@ -60,14 +62,31 @@ import { dumpTruckGeo, excavatorGeo, truckWheelGeo, TRUCK_WHEELS } from './road-
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { TRACTOR, TRAILERS, TRACTOR_WHEELS, TRAILER_GEO, hitchOf, towStep, towStraight, wrap, tractorGeo, wheelGeo, rigMaterial, tinted, setTint, paintFor,
   RUNABOUT, OUTBOARD, runaboutHullGeo, outboardGeo, runaboutFits, boatOff, bunksNear, hullDistance } from './trailers.js';
-import { MOTO_SPECS, HELMET_OF, buildMotoGeometry, buildMotoWheel, buildHelmetGeometry, createMotoMaterial, motoRiderPose } from './motorcycles.js';
-// The frames of the pedalled two-wheelers taken from the bike lane (motorcycles.js's bicycle and e-bike): saddle, bars,
-// bottom bracket and crank, in the bike's own space (+Z forward), for the rider's pedalling (PersonRig.ride)
-const PEDALLED = {
-  bicycle: { seat: new THREE.Vector3(0, 0.97, -0.22), bars: new THREE.Vector3(0, 0.98, 1.04 / 2 - 0.22), gripHalf: 0.22, bracket: new THREE.Vector3(0, 0.3, 0.02), crankLength: 0.16 },
-  ebike: { seat: new THREE.Vector3(0, 0.97, -0.24), bars: new THREE.Vector3(0, 1.0, 1.12 / 2 - 0.22), gripHalf: 0.22, bracket: new THREE.Vector3(0, 0.3, 0.02), crankLength: 0.16 }
-};
+import { stairSpeed } from './step-contact.js';
+import { benchMove, benchPose, rise } from './bench-transfer.js';
+import { seatFooting, seatInPlace } from './seats.js';
+import { blockLift, fitBicycle, sampleTyres } from './wheel-support.js';
+import { axleContact, fitAxles, settleWheels } from './axle-contact.js';
+import { hasShaft, trunkContact, followTrunk, rideLogs } from './tree-contact.js';
+import { stepOut } from './vehicle-access.js';
+import { dogParkAt } from './dog-park-sites.js';
+import { doorLayout } from './car-door.js';
+import { PEDALLED, startPickup, mountPose } from './cycle-transfer.js';
+import { dropBike, standBike, updateBikeFall, liftPose } from './bike-fall.js';
+import { beginTransfer, advanceTransfer, poseTransfer } from './door-transfer.js';
+import { touringKayak } from './touring-kayak.js';
+import { BANKS, bankLift } from './sled-snow.js';
+import { BmxRide } from './bmx.js';
+import { playerBicycle, crankSet, RADIUS as CYCLE_RADIUS, HALF_BASE } from './player-bicycle.js';
+import { MOTO_SPECS, HELMET_OF, buildMotoGeometry, buildMotoWheel, buildHelmetGeometry, createMotoMaterial, motoRiderPose, makeBikeDial } from './motorcycles.js';
 
+// (a mesh made only for one vehicle the player has: its shape, and its material unless `shared`, let go when that
+// vehicle is taken off its root: stripCar)
+function carOwn(mesh, shared = false) {
+  mesh.geometry.userData.carOwned = true;
+  if (!shared) mesh.material.userData.carOwned = true;
+  return mesh;
+}
 // Player models, animation and movement for walking, driving, cycling and flying.
 
 // Spawn on Main St in downtown Ann Arbor, between William and Liberty, facing north up Main
@@ -102,19 +121,28 @@ function riverStillness(x, z) {
   const t = Math.max(0, Math.min(1, (0.6 - fall) / 0.4));
   return t * t * (3 - 2 * t);
 }
-// The player's own car: a maize sports car with GO BLU plates
-const OWN_CAR = { kind: 'sports', hex: 0xffcb05, style: 0, nos: true };
-// Nitrous: about one in three of the fast cars (and the player's own) has a bottle in the trunk. Held (Shift, the
+// The player's own car: a maize supercar with GO BLU plates
+const OWN_CAR = { kind: 'supercar', hex: 0xffcb05, style: 0, nos: true };
+// Nitrous: the supercar and the superbike have bottles. Held (Shift, the
 // controller's right stick click), it gives the engine about 60% more pull and a quarter more top end, for about six
 // seconds in all; the bottle fills again slowly by itself, in about two minutes, or in about a second stopped or
 // creeping under a gas station's canopy (`nos.pump`, set by main.js)
 // Lamp: a car into a wall faster than this (m/s into it, about 25 mph) is a big hit: smashWall
 const WALL_SMASH = 11;
-const NOS_KINDS = new Set(['sports', 'coupe', 'gt', 'muscle', 'supercar', 'roadster', 'sportbike', 'adventure']);
-// On a motorbike the flame is a single one from its can ([x, y, z, rise]: motorcycles.js draws the can there), and the
-// nitrous lifts the front into a wheelie (wheelie)
-const BIKE_NOS_TIPS = { sportbike: [[-0.17, 0.627, -0.585, 0.59]], adventure: [[-0.222, 0.94, -0.745, 0.62]] };
+const NOS_KINDS = new Set(['supercar', 'superbike']);
+// Motorbike pipes [x, y, z, rise] for the overrun and the superbike's twin jets.
+const BIKE_NOS_TIPS = { sportbike: [[-.17, .627, -.585, .59]], superbike: MOTO_SPECS.superbike.tips };
+const SUPERBIKE_NOS = { pull: .48, top: .19, seconds: 4, refill: 18, pump: 1 };
 const NOS = { pull: 0.6, top: 0.25, seconds: 6, refill: 120, pump: 1 };
+// Below 2 m/s the rig walks. The old top speed is still available for
+// roughly a city block, with the same acceleration and stair limits.
+const FOOT = { walk: 1.8, run: 8.2, seconds: 12, refill: 9 };
+
+function catchBreath(s, dt) {
+  s.running = false;
+  s.left = Math.min(1, s.left + dt / FOOT.refill);
+}
+
 // Pops from the exhaust on the overrun (updateCar): lifting off after the revs have built, or the nitrous closing,
 // gives up to `n` short pops, `chance` of the time, a flash from the pipes `size` long (nos-flame.js pop) and a crackle
 // (audio-system.js ownCar); rowdy on the muscle car, the hot hatch and the supercar, crisp on the others, and never
@@ -125,9 +153,10 @@ const POPS = {
   sports: { n: 2, chance: 0.65, size: 0.45, rowdy: false }, gt: { n: 2, chance: 0.55, size: 0.4, rowdy: false },
   roadster: { n: 2, chance: 0.5, size: 0.38, rowdy: false },
   // (and from the sport bike's can)
+  superbike: { n: 3, chance: .85, size: .48, rowdy: false },
   sportbike: { n: 3, chance: 0.6, size: 0.42, rowdy: false }
 };
-const nosOf = (look) => NOS_KINDS.has(look.kind) && look.nos ? { left: 1, on: 0, used: 0 } : null;
+const nosOf = (look) => NOS_KINDS.has(look.kind) ? { left: 1, on: 0, used: 0 } : null;
 const isOwnCar = (look) => look.kind === OWN_CAR.kind && look.hex === OWN_CAR.hex;
 // A police cruiser (cars.js livery 1, AAPD's electric car 6) or the ambulance (5) taken by the player: its light bar
 // and siren, switched on and off with L (main.js toggleSiren); 'police', 'ambulance' or null
@@ -184,13 +213,17 @@ const CAR_HANDLING = {
   roadster: { mass: 1000, speed: 62, acceleration: 6.2, powerSpeed: 20, drag: 0.0003, brake: 11.5, grip: 12, cornering: 16, wheelbase: 2.31, steer: 18, yaw: 17, roll: 0.012, pitch: 0.02 }, // 139 mph and 60 in 5.5 s
   van: { mass: 2800, speed: 44.7, acceleration: 4.3, powerSpeed: 16.9, drag: 0.000343, brake: 8.2, grip: 7.2, cornering: 7, wheelbase: 3.6, steer: 6.5, roll: 0.02, pitch: 0.036 }, // 100 mph and 60 in 7.5 s
   // motorcycles (motorcycles.js): light, quick off the line, leaning into bends
-  // the sport bike turns on a dime: sticky tires, a quick wheel and a wide lock
-  sportbike: { mass: 280, speed: 71.5, acceleration: 9, powerSpeed: 33.9, drag: 0.000686, brake: 10.1, grip: 24, cornering: 30, wheelbase: 1.4, steer: 30, lock: 0.9, yaw: 22, roll: 0, pitch: 0.03 }, // 160 mph and 60 in 3.1 s
-  cruiser: { mass: 395, speed: 51.4, acceleration: 7.6, powerSpeed: 20.6, drag: 0.000911, brake: 8.9, grip: 10, cornering: 11, wheelbase: 1.65, steer: 10, roll: 0, pitch: 0.025 }, // 115 mph and 60 in 3.9 s
-  scooter: { mass: 240, speed: 35.8, acceleration: 3.4, powerSpeed: 19.5, drag: 0.001125, brake: 8.9, grip: 10, cornering: 12, wheelbase: 1.3, steer: 14, roll: 0, pitch: 0.025 }, // 80 mph and 60 in 10 s
-  touring: { mass: 460, speed: 53.6, acceleration: 9, powerSpeed: 18.1, drag: 0.000848, brake: 8.9, grip: 10, cornering: 10, wheelbase: 1.62, steer: 9, roll: 0, pitch: 0.022 }, // 120 mph and 60 in 3.4 s
-  adventure: { mass: 317, speed: 62.6, acceleration: 9.4, powerSpeed: 31.7, drag: 0.001041, brake: 10.1, grip: 11, cornering: 12, wheelbase: 1.55, steer: 12, roll: 0, pitch: 0.03 }, // 140 mph and 60 in 3.0 s
+  // On a motorbike the rider limits how fast the bars tip the bike into a tight bend (maxYaw, rad/s).
+  // Lift is the wheelie angle in radians. Larger, longer bikes take a little more effort to lift.
+  superbike: { mass: 266, speed: 86.3, acceleration: 12.6, powerSpeed: 35, drag: .00051, brake: 15.4, grip: 22, cornering: 19, wheelbase: 1.44, steer: 14, lock: .75, yaw: 18, maxYaw: 2.16, lift: .58, roll: 0, pitch: .039, aero: .16 },
+  sportbike: { mass: 280, speed: 71.5, acceleration: 10.8, powerSpeed: 31.5, drag: 0.000686, brake: 14, grip: 20, cornering: 17, wheelbase: 1.4, steer: 14, lock: 0.75, yaw: 17, maxYaw: 2.1, lift: 0.54, roll: 0, pitch: 0.036 },
+  cruiser: { mass: 395, speed: 51.4, acceleration: 8.4, powerSpeed: 21, drag: 0.000911, brake: 11.5, grip: 14, cornering: 11.5, wheelbase: 1.65, steer: 10, lock: 0.69, yaw: 13, maxYaw: 1.65, lift: 0.35, roll: 0, pitch: 0.032 },
+  scooter: { mass: 240, speed: 35.8, acceleration: 5.6, powerSpeed: 16, drag: 0.001125, brake: 10, grip: 13.5, cornering: 11.5, wheelbase: 1.3, steer: 14, lock: 0.78, yaw: 16, maxYaw: 2.2, lift: 0.38, roll: 0, pitch: 0.032 },
+  touring: { mass: 460, speed: 53.6, acceleration: 9.6, powerSpeed: 20, drag: 0.000848, brake: 12, grip: 14, cornering: 11, wheelbase: 1.62, steer: 10, lock: 0.66, yaw: 12, maxYaw: 1.55, lift: 0.32, roll: 0, pitch: 0.028 },
+  adventure: { mass: 317, speed: 62.6, acceleration: 10.4, powerSpeed: 30.5, drag: 0.001041, brake: 13, grip: 17, cornering: 14.5, wheelbase: 1.55, steer: 13, lock: 0.78, yaw: 16, maxYaw: 2, lift: 0.56, roll: 0, pitch: 0.038, dirt: 0.67 },
   // and what's borrowed from the bike lane: a bicycle, an e-scooter and a hoverboard, at their own gentle pace
+  bmx: { mass: 88, speed: 12.6, acceleration: 5.3, powerSpeed: 6.9, brake: 8.2, grip: 13.8, cornering: 13,
+    wheelbase: .966, steer: 16, lock: .76, yaw: 18, maxYaw: 2.6, roll: 0, pitch: .02 },
   bicycle: { mass: 95, speed: 13.4, acceleration: 2.8, powerSpeed: 5, brake: 6, grip: 9, cornering: 10, wheelbase: 1.04, steer: 14, roll: 0, pitch: 0.02 },
   // pedal-assisted to 28 mph, as a Class 3 e-bike is
   ebike: { mass: 115, speed: 13.9, acceleration: 4.2, powerSpeed: 9, brake: 6.5, grip: 9.5, cornering: 10, wheelbase: 1.12, steer: 14, roll: 0, pitch: 0.02 },
@@ -218,14 +251,14 @@ const CAR_HANDLING = {
 // the electric kinds (audio-sources.js gives them a motor's whine, not an engine)
 const ELECTRIC_CARS = new Set(['evsedan', 'evhatch', 'evsuv', 'evpickup', 'wedgetruck']);
 const MACHINE_BOX = { dumptruck: [1.3, 4.6], excavator: [1.45, 2.4], stairtruck: [1.25, 5.3], fueltruck: GROUND.fueltruck.box, tug: GROUND.tug.box };
-let paintSlots = 0; // each player's car materials their own (createCarEntity)
+let paintSlots = 0; // each controller manager's car materials its own (createCarEntity)
 const MACHINES = { dumptruck: 'Dump Truck', excavator: 'Excavator', stairtruck: 'Airstairs', fueltruck: 'Fuel Truck', tug: 'Baggage Tug' };
 // How fast each kind goes backwards (m/s), where that isn't a car's reverse gear (CAR_DRIVE): a motorbike has none and
 // is walked back astride it, a bicycle or a scooter is pushed back on foot, a hoverboard tilts back gently, the trucks
 // back up in their low reverse gear and the excavator's tracks run as fast either way
 const REVERSE = {
-  sportbike: 1, cruiser: 1, scooter: 1, touring: 1, adventure: 1,
-  bicycle: 1.2, ebike: 1.2, escooter: 1.2, hoverboard: 2,
+  superbike: 1, sportbike: 1, cruiser: 1, scooter: 1, touring: 1, adventure: 1,
+  bmx: 1.2, bicycle: 1.2, ebike: 1.2, escooter: 1.2, hoverboard: 2,
   dumptruck: 3.5, stairtruck: 3, fueltruck: 3.4, tug: 2.5, excavator: 1.5, semi: 3.4
 };
 // (and the snowplow's, the tow truck's and the trail buggy's: special-vehicles.js)
@@ -276,7 +309,7 @@ const EARBUD_GEO = (() => {
   }
   return mergeGeometries(parts.map((g) => g.toNonIndexed()));
 })();
-// (this run of the code: a second player's manager made in it leaves the first one's pairs alone)
+// (this run of the code: a pair made in it is left alone, only a run before's taken away)
 const EARBUD_RUN = Math.random();
 function makeEarbuds(scene, who) {
   // the scene outlives a change to the code: take away the pair a previous run left in it
@@ -305,14 +338,14 @@ function placeOnHead(cap, rig, on) {
   // the world's matrices update only for its listed moving parts, so this updates its own
   cap.updateMatrixWorld(true);
 }
-// How far (m) from every player's view a way of getting around the player isn't in is still drawn: past that it's a
-// few pixels at most, and drawing it costs as much as drawing it close (update); and every player's view, for that
+// How far (m) from the player's view a way of getting around the player isn't in is still drawn: past that it's a
+// few pixels at most, and drawing it costs as much as drawing it close (update)
 const FAR_HIDDEN = { car: 400, cyclist: 250, helicopter: 700, kayak: 300 };
-const VIEWS = new Set();
 // The player's two-wheelers' shapes, by kind (createBikeEntity)
 const BIKE_SHAPES = new Map();
 // The walking camera, which the fall and the bus change for a while and give back
 const WALK_CAMERA = { d: 4.8, h: 2.4, y: -0.35 };
+const WALK_RADIUS = .48;
 
 // The player's road bike: about 30 mph flat out on the flat (Lamp: the person asked for it nearer 30 than the 21 a
 // strong rider's 4 W/kg gives), slower up the hills; the same pull away from a stop. The slope's pull is
@@ -325,7 +358,7 @@ const BICYCLE_DRIVE = {
 // Its gears, as wheel turns per turn of the cranks (a compact double's spread), shifted for it to keep the cadence near
 // 90 rpm while pedalling (updateCyclist); each shift a derailleur's click (audio-system.js ride)
 const BIKE_GEARS = [1.15, 1.35, 1.55, 1.8, 2.05, 2.35, 2.65, 3.0, 3.4, 3.85, 4.3];
-const BIKE_WHEEL = 2 * Math.PI * 0.35; // m the 35 cm wheel rolls each turn
+const BIKE_WHEEL = 2 * Math.PI * CYCLE_RADIUS; // m the 35 cm wheel rolls each turn
 
 // The triggers' own motors, where the controller and the browser have them (Chromium's 'trigger-rumble': an Xbox
 // controller in Edge or the Xbox's web view); elsewhere nothing (lamp-game.js rumble has only the two big motors)
@@ -364,7 +397,8 @@ const HUMP_LAUNCH = 11;
 // the top of its dome (roundabouts.js)
 const ISLAND_LAUNCH = 8;
 // (and on a roof they came down on: personFloor)
-const personGround = (controllers, x, z) => controllers.personFloor(x, z);
+// The rig plants on the visible surface. Keep the original step heights for movement and collisions.
+const personGround = (controllers, x, z) => controllers.personFloor(x, z, true);
 // The SUPERJUMP cheat (cheats.js): the jump's take-off speed, about 21 m up under the on-foot 14.5 m/s² (the ordinary
 // jump's 5.2 m/s is about 0.9 m), and how hard it must come down to leave a crater (craters.js, main.js onSuperLand)
 const SUPER_JUMP_SPEED = 25;
@@ -377,21 +411,26 @@ const RIDER_THROW_SPEED = 7.5;
 // a motorbike that hits a wall or a car this hard (m/s closing, about 16 mph) throws its rider off
 const MOTO_THROW_SPEED = 7;
 const DIVE_GET_UP = 1.15; // where a dive's prone pause begins: a fallen body gets up from there
-const _helmetUp = new THREE.Vector3();
 const hash01 = (x) => { const v = Math.sin(x * 127.1 + 311.7) * 43758.5453; return v - Math.floor(v); };
 
+function clearLogContact(car) {
+  car.logs = null;
+  car.axles?.logLift?.fill(0);
+  car.logMask = car.plateLift = car.platePitch = 0;
+}
+
 // `box`: the car's entity, whose own size (boxW, boxL) it collides at
-function collisionBody(mode, radius, heading, margin = 0, box = null) {
+function collisionBody(mode, radius, heading, margin = 0, box = null, body = {}) {
   const car = mode === 'car';
   const sin = Math.sin(heading), cos = Math.cos(heading);
   const hx = (box?.boxW ?? 0.86) + margin, hz = (box?.boxL ?? 2.18) + margin;
-  return {
-    car, sin, cos, hx, hz, radius: radius + margin,
-    extX: car ? Math.abs(cos) * hx + Math.abs(sin) * hz : radius + margin,
-    extZ: car ? Math.abs(sin) * hx + Math.abs(cos) * hz : radius + margin,
-    bottom: mode === 'helicopter' ? -0.25 : 0,
-    top: mode === 'helicopter' ? 3.2 : car ? 1.8 : 1.9
-  };
+  body.car = car; body.sin = sin; body.cos = cos; body.hx = hx; body.hz = hz;
+  body.radius = radius + margin; body.centerZ = box?.axles?.centerZ || 0;
+  body.extX = car ? Math.abs(cos) * hx + Math.abs(sin) * hz : body.radius;
+  body.extZ = car ? Math.abs(sin) * hx + Math.abs(cos) * hz : body.radius;
+  body.bottom = mode === 'helicopter' ? -0.25 : 0;
+  body.top = mode === 'helicopter' ? 3.2 : car ? 1.8 : 1.9;
+  return body;
 }
 
 // The height of a building's roof at (x, z), or -Infinity outside it: a house's own pitched roofs (houses.js gives its
@@ -431,16 +470,30 @@ const HULL_LINE = [[1.08, -3.2], [1.08, 1.2], [0.72, 2.3], [0.12, 3.05], [-0.12,
 // Where the car's wheels touch, [across, along] in metres from its middle
 const CAR_CORNERS = [[0, 0], [-0.8, 1.35], [0.8, 1.35], [-0.8, -1.35], [0.8, -1.35]];
 
+// Every controller manager and the streamed city use the same collider
+// objects. A per-manager counter could mark a pole seen for another one,
+// or skip it on the first query after rebuilding the cells.
+let colliderQuery = 0;
+const colliderKey = (ix, iz) => (ix + 4096) * 8192 + (iz + 4096);
+
 // Michigan Stadium's collider (landmarks.js), which keeps cars and people outside its wall but not the helicopter
 // (Lamp: not a landmark's own strips (keepsSurvey), whose middles can fall in the bowl's reach: Crisler Center's next
 // door, taken for the stadium's, had no roof to land on)
 const isStadium = (c) => !c.solid && (c.stadium || (c._bowl ??= !c.polygon && !c.obb && !c.keepsSurvey
   && bowlSurface((c.minX + c.maxX) / 2, (c.minZ + c.maxZ) / 2) !== null));
 
+const isBuildingSolid = c => !isStadium(c) && !c.stand && !c.stepOn && !c.thin && !c.knock && !c.parked
+  && !c.onHit && (c.deck || c.maxY - (c.minY ?? 0) >= 2.2);
+
 // Movement and teleports share exact footprint checks after rejecting distant bounds.
 // Walking/cycling/flying use circles; cars use oriented rectangles.
 function buildingContact(c, x, y, z, body, contact) {
   if (y + body.bottom >= c.maxY || y + body.top <= (c.minY ?? 0)) return false;
+  if (c.knock?.log?.clear) return false;
+  if (body.car && c.thin) {
+    const tree = c.fixedTree || (hasShaft(c.knock) && c.knock);
+    if (tree && !tree.landed) return trunkContact(tree, x, z, body, contact);
+  }
   if (x + body.extX <= c.minX || x - body.extX >= c.maxX || z + body.extZ <= c.minZ || z - body.extZ >= c.maxZ) return false;
   if (c.polygon) return polygonContact(c.polygon, x, z, body, contact);
   const o = c.obb;
@@ -466,6 +519,14 @@ function buildingContact(c, x, y, z, body, contact) {
         nx = ax * sign; nz = az * sign;
       }
     }
+  } else if (c.fixedTree || (c.knock?.kind === 'tree' && !c.knock.landed)) {
+    // Circle against a standing trunk. Use the same radius as the grid,
+    // so a dog or walker can slide around the bark without catching a corner.
+    const d = Math.hypot(dx, dz);
+    depth = hx + body.radius - d;
+    if (depth <= 0) return false;
+    nx = d ? dx / d : 1;
+    nz = d ? dz / d : 0;
   } else {
     const qx = lx - Math.max(-hx, Math.min(hx, lx));
     const qz = lz - Math.max(-hz, Math.min(hz, lz));
@@ -494,6 +555,23 @@ function buildingContact(c, x, y, z, body, contact) {
 // impulse at the corner or face that touched, from its weight and its spin's lever arm, with a little bounce and the
 // panels' sliding friction, so a glancing hit turns it along the wall and a hit at one corner spins it. Says the
 // closing speed and the change of velocity it gave.
+const rackBounds = {}, rackBody = {};
+const dogBody = collisionBody('person', .3, 0), dogHit = { nx: 0, nz: 0, depth: 0 };
+// After a parked car is taken, its parking collider is gone. Retain the
+// actual car as an obstacle for the dog, the owner and their sight lines.
+const dogCar = { obb: {} };
+function dogCarAt(car, p, margin) {
+  if (!car?.cockpit || car.airborne || !car.mesh.visible) return null;
+  const q = car.position, reach = car.boxL + car.boxW;
+  if (Math.abs(q.x-p.x) > reach+margin || Math.abs(q.z-p.z) > reach+margin) return null;
+  const c = dogCar, o = c.obb;
+  c.minX = q.x-reach; c.maxX = q.x+reach;
+  c.minZ = q.z-reach; c.maxZ = q.z+reach;
+  c.minY = q.y; c.maxY = q.y + (car.cockpit.layout.low ? 1.29 : 1.64);
+  o.cx = q.x; o.cz = q.z; o.hx = car.boxW; o.hz = car.boxL;
+  o.cs = Math.cos(car.heading); o.sn = Math.sin(car.heading);
+  return c;
+}
 const wallHit = { closing: 0, dv: 0, x: 0, z: 0 };
 // (`at`: something narrow it met, a pole or a trunk, { x, z }: the contact is where that stands, on the car's skin,
 // not the middle of the face that met it, so a pole caught on a corner swings the car round it)
@@ -572,7 +650,7 @@ class ThirdPersonControllerManager {
       up: false,
       down: false,
       lookBack: false, // held: the follow view looks behind (cameras.js)
-      boost: false // held: a car's nitrous, if it has a bottle (updateCar)
+      boost: false // hold to run on foot, use nitrous or do a BMX tabletop
     };
 
     this.entities = {
@@ -723,23 +801,25 @@ class ThirdPersonControllerManager {
     for (const action of Object.keys(this.keys)) this.keys[action] = false;
   }
 
-  setMode(mode) {
+  setMode(mode, exit = null) {
     if (!this.entities[mode]) return;
     const person = this.entities.person;
+    if (this.dog?.active && mode !== 'dog' && this.dog.rideMode !== mode) this.dog.stop();
     if (person.onBus && mode !== 'person') this.getOffBus(this.traffic?.leaveBus());
     // On foot from inside something: out beside it
-    const ridden = mode === 'person' && person.riding ? this.entities[person.riding] : null;
+    const withDog = mode === 'dog' && this.dog?.riding && this.activeMode !== 'dog';
+    const ridden = (withDog || mode === 'person') && person.riding ? this.entities[person.riding] : null;
     if (mode !== 'person') {
       // straight into something else (the mode keys, the bumpers): the player is in it, and what they were in is left
       // empty; their figure never stays behind on its own
       if (person.riding && person.riding !== mode && this.entities[person.riding]) this.entities[person.riding].leftEmpty = true;
-      person.riding = mode;
+      person.riding = mode === 'dog' ? null : mode;
       this.entities[mode].leftEmpty = false;
       if (person.chute) this.dropChute();
       // a fall not yet got up from ends here, or the next time on foot would carry on with it where it began
       person.fallen = null;
       if (person.rig) person.rig.ragdolling = false;
-      if (person.sitting) { person.sitting = null; person.rig.placed = false; }
+      if (person.sitting) this.releaseSeat(person);
       if (person.swing) this.leaveSwing(false);
       this._personStanding?.clear();
     } else person.riding = null;
@@ -747,7 +827,7 @@ class ThirdPersonControllerManager {
     this.activeMode = mode;
     if (ridden) {
       ridden.leftEmpty = true;
-      this.placePersonBeside(ridden);
+      this.placePersonBeside(ridden, exit);
     }
     const active = this.entities[mode];
     if (active.mesh) active.mesh.visible = true;
@@ -765,10 +845,23 @@ class ThirdPersonControllerManager {
     const car = this.entities.car;
     // a flying car left in the air (FLYCAR): it falls, as a car left mid-jump does (coastEmpty)
     if (mode !== 'car' && car?.flying) { car.flying = false; car.coasting = true; }
+    if (before !== mode) {
+      this.cycleMove = null;
+      const previous = this.doorMove;
+      const into = (before === 'person' || (before === 'dog' && car.dogPassenger && !car.dogPassenger.phase)) && mode === 'car';
+      const out = before === 'car' && (mode === 'person' || withDog) && !!exit;
+      this.doorMove = (into || out) ? beginTransfer(this, car, person, out, previous) : null;
+      if (previous && previous !== this.doorMove) previous.swing(0);
+      if (withDog) {
+        if (this.dog.companion.mode) this.dog.companion.leave();
+        else this.dog.passenger.leave();
+      } else if (into && car.dogPassenger) car.dogPassenger.door();
+    }
     // a car left with a bike's ways by an earlier swap loses them
     if (car?.bike && this.carLook && !MOTO_SPECS[this.carLook.kind]) { car.riderMesh?.removeFromParent(); delete car.bike; delete car.quiet; delete car.riderMesh; delete car.riderPose; }
     if (mode !== 'car' && car?.carState) car.carState.value.x = car.carState.value.w = 0;
     if (car?.riderMesh) car.riderMesh.visible = mode === 'car';
+    if (mode !== 'car') car?.bmx?.reset();
     // the page's half of a change of mode (its buttons, hints and touch controls), for the changes the controller makes
     // on its own: thrown off a bike, knocked off by a car
     if (mode !== before) this.onModeChange?.(mode, before);
@@ -779,6 +872,8 @@ class ThirdPersonControllerManager {
   }
 
   teleportActiveTo(x, z, heading = Math.PI, savedAltitude = null) {
+    if (this.dog?.companion?.mode === 'person') this.setMode('dog');
+    this.finishDoor();
     if (this.entities.person.onBus) { this.traffic?.leaveBus(); this.getOffBus(null); }
     const ent = this.getActiveEntity();
     // (somewhere else from a train's cab: the train is left standing on its line, and the player is there in their
@@ -787,15 +882,12 @@ class ThirdPersonControllerManager {
     this.resetInput();
     if (!Number.isFinite(heading)) heading = ent.heading;
     if (this.activeMode === 'kayak') {
-      // in the Argo Cascades' channel, shallower than the river, it stays where it was put and faces as it was asked
-      const inChannel = Number.isFinite(x) && Number.isFinite(z) && inCascades(x, z);
-      const water = inChannel ? null : Number.isFinite(x) && Number.isFinite(z) ? nearestWater(x, z, 2500) : null;
-      if (inChannel) {
-        ent.position.set(x, waterLevel(x, z) ?? ent.position.y, z);
-        ent.heading = heading;
-      } else if (water) {
+      // The Cascades are shallower than the river searched by nearestWater.
+      const launch = cascadePutIn(x, z, heading, ent.open ? FEEL[ent.boat].half : undefined);
+      const water = launch ?? (Number.isFinite(x) && Number.isFinite(z) ? nearestWater(x, z, 2500) : null);
+      if (water) {
         ent.position.set(water.x, waterLevel(water.x, water.z) ?? ent.position.y, water.z);
-        ent.heading = this.downstreamHeading(water.x, water.z, heading);
+        ent.heading = launch?.heading ?? this.downstreamHeading(water.x, water.z, heading);
       }
       ent.ashore = null;
       ent.beached = false;
@@ -812,12 +904,14 @@ class ThirdPersonControllerManager {
     const atY = heli || savedAltitude == null ? -Infinity : savedAltitude;
     const destination = this.findTeleportPosition(x, z, heading, altitude, atY);
     if (destination) {
+      if (ent.sitting) this.releaseSeat(ent);
       ent.position.x = destination.x;
       ent.position.z = destination.z;
       ent.heading = heading;
       ent.position.y = heli ? altitude : this.getGroundHeight(destination.x, destination.z, this.activeMode, atY);
     }
     ent.speed = 0;
+    if (ent.fall) standBike(ent);
     ent.airborne = false; ent.vy = 0; ent.tumble = null;
     if (this.activeMode === 'person') {
       ent.verticalVel = 0;
@@ -842,9 +936,17 @@ class ThirdPersonControllerManager {
       ent.prevX = ent.position.x;
       ent.prevZ = ent.position.z;
       ent.vx = ent.vz = ent.angularVel = ent.steerAngle = 0;
-      ent.pitchVel = ent.rollVel = ent.heaveY = ent.heaveVel = 0;
+      ent.treeJolt = ent.pitchVel = ent.rollVel = ent.heaveY = ent.heaveVel = 0;
+      clearLogContact(ent);
       ent.chassisPivot.rotation.x = ent.chassisPivot.rotation.z = 0;
-      ent.wheelie = ent.wheelieVel = ent.wheelieShown = 0;
+      ent.wheelie = ent.wheelieVel = ent.wheelieShown = ent.wheelieDistance = ent.wheelieTime = 0;
+      ent.wheelieCounting = false;
+      ent.bmx?.reset();
+      if (ent.nos) {
+        ent.nos.wanted = ent.nos.closed = ent.nos.filling = false;
+        ent.nos.on = 0;
+        ent.nosFlames?.userData.update(0);
+      }
       ent.chassisPivot.position.y = 0;
       ent.lastCollisionSpark = null;
       for (const wheel of ent.wheels) if (wheel.isFront) wheel.steerPivot.rotation.y = 0;
@@ -862,6 +964,7 @@ class ThirdPersonControllerManager {
       ent.tiltPivot.rotation.x = ent.tiltPivot.rotation.z = 0;
       ent.tiltPivot.position.y = HELI_REST;
     }
+    if (this.activeMode === 'dog') this.dog.teleported();
     ent.mesh.position.copy(ent.position);
     ent.mesh.rotation.y = ent.heading;
     return { x: ent.position.x, z: ent.position.z };
@@ -872,15 +975,17 @@ class ThirdPersonControllerManager {
   findTeleportPosition(x, z, heading, altitude, atY) {
     if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
     const heli = this.activeMode === 'helicopter';
-    const radius = heli ? 4.5 : this.activeMode === 'person' ? 0.48 : 0.65;
+    const onPaws = this.activeMode === 'dog';
+    const radius = heli ? 4.5 : onPaws || this.activeMode === 'person' ? 0.48 : 0.65;
     const sinH = Math.sin(heading), cosH = Math.cos(heading);
     const entity = this.getActiveEntity();
-    const shape = collisionBody(this.activeMode, radius, heading, 0.1, entity);
+    const shape = collisionBody(this.activeMode, radius, heading, entity.bike && entity.quiet ? .012 : .1, entity);
     const reach = Math.max(shape.extX, shape.extZ);
     const margin = heli ? 6000 : 0;
     // Conservative body cylinders, including the taxi's corners, bicycle wheels and helicopter tail/rotor.
-    const body = { person: [0.48, 1.9], car: [2.4, 1.9], cyclist: [1.0, 1.9], helicopter: [6.2, 3.2], kayak: [1.9, 1.2] };
-    const others = Object.values(this.entities).filter(e => e !== entity).map(e => ({
+    const body = { dog: [0.48, 1.1], person: [0.48, 1.9], car: [2.4, 1.9], cyclist: [1.0, 1.9], helicopter: [6.2, 3.2], kayak: [1.9, 1.2] };
+    // The handler will move with the dog, including on a very short hop.
+    const others = Object.values(this.entities).filter(e => e !== entity && !(onPaws && e.type === 'person')).map(e => ({
       x: e.position.x, z: e.position.z, radius: body[e.type][0],
       bottom: e.position.y - (e.type === 'helicopter' ? 0.7 : 0), top: e.position.y + body[e.type][1]
     }));
@@ -901,7 +1006,7 @@ class ThirdPersonControllerManager {
     };
     const clear = (p) => {
       if (!p) return false;
-      const baseY = heli ? altitude : this.getGroundHeight(p.x, p.z, this.activeMode, atY);
+      const baseY = heli ? altitude : this.getGroundHeight(p.x, p.z, onPaws ? 'person' : this.activeMode, atY);
       // Keep other player models out of both the arrival and its default chase view. A corridor also prevents a
       // parked car between camera and character from hiding the character even when the camera itself is outside it.
       const viewTop = baseY + Math.max(body[entity.type][1], cameraUp);
@@ -913,6 +1018,10 @@ class ThirdPersonControllerManager {
       }
       for (const c of this.nearColliders(p.x, p.z, reach)) {
         if (buildingContact(c, p.x, baseY, p.z, shape)) return false;
+      }
+      if (onPaws) {
+        p.y = baseY;
+        return entity.owner.landing(p,heading);
       }
       return true;
     };
@@ -939,14 +1048,15 @@ class ThirdPersonControllerManager {
     root.name = 'PlayerPerson';
 
     // One skinned person, posed in world space every frame by its rig (walk, run, turn, jump)
-    const crowd = new PersonCrowd(1, { farDistance: Infinity });
+    const crowd = new PersonCrowd(2, { farDistance: Infinity });
     crowd.meshes.forEach((m) => this.scene.add(m));
     const rig = new PersonRig({ ...PLAYER_LOOK, armSwing: 1.0 });
+    rig.soleFloor = (x, z) => this.personFloor(x, z, true);
 
     // Soft Under-Foot Contact Shadow (AO)
     const shadowGeo = new THREE.PlaneGeometry(0.85, 0.85);
     shadowGeo.rotateX(-Math.PI * 0.5);
-    const pedShadow = new THREE.Mesh(shadowGeo, createContactShadowMaterial({ round: true }));
+    const pedShadow = carOwn(new THREE.Mesh(shadowGeo, createContactShadowMaterial({ round: true, foot: true })));
     pedShadow.position.y = 0.02;
     pedShadow.renderOrder = 998;
     root.add(pedShadow);
@@ -956,6 +1066,7 @@ class ThirdPersonControllerManager {
     return {
       type: 'person',
       label: 'Pedestrian',
+      stamina: { left: 1, running: false, empty: false, available: true },
       mesh: root,
       shadow: pedShadow,
       crowd,
@@ -995,18 +1106,20 @@ class ThirdPersonControllerManager {
     const taxiLoftMat = createLoftedCarMaterial(spec, look.hex, { slot: this.paintSlot ??= ++paintSlots, style: look.style || 0 });
 
     // 1. 3D Lofted SUV Body + Curved Windscreens + Crowned Roof + Side Mirrors + Roof Rails
-    const carBodyGeo = buildCarGeometry(spec, false);
-    const carBodyMesh = new THREE.Mesh(carBodyGeo, taxiLoftMat);
+    const carBodyGeo = buildCarGeometry(spec, false, true);
+    const carBodyMesh = carOwn(new THREE.Mesh(carBodyGeo, taxiLoftMat), true);
     carBodyMesh.castShadow = true;
     carBodyMesh.receiveShadow = true;
     chassisPivot.add(carBodyMesh);
+    const cockpit = outfitCar(chassisPivot, spec, this._dashboard ??= driverMaterials());
+    cockpit.panels.shell = carBodyMesh;
 
     // 3. The Michigan license plate on the raked rear bumper, tilted to follow the fascia (Michigan issues no front plate)
     const nyPlateTex = own ? (this._goBluPlate ??= createGoBluePlateTexture()) : null;
-    const nyPlateMat = own ? new THREE.MeshStandardNodeMaterial({ map: nyPlateTex, roughness: 0.28 }) : null;
+    const nyPlateMat = own ? new THREE.MeshStandardNodeMaterial({ map: nyPlateTex, color: 0xbfc6c6, roughness: 0.58 }) : null;
     for (const front of own ? [false] : []) {
       const y = spec.plates[front ? 0 : 1];
-      const plate = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.14, 0.008), nyPlateMat);
+      const plate = carOwn(new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.14, 0.008), nyPlateMat));
       plate.position.set(0, y, carTipZ(spec, y, front) + (front ? 0.003 : -0.003));
       plate.rotation.x = Math.atan((carTipZ(spec, y + 0.07, front) - carTipZ(spec, y - 0.07, front)) / 0.14);
       chassisPivot.add(plate);
@@ -1016,8 +1129,8 @@ class ThirdPersonControllerManager {
     const carState = taxiLoftMat.userData.carState;
 
     // 4. Steerable & Spinning 3D LatheGeometry Tyres + Recessed 5-Spoke Alloy Wheels
-    const leftWheelGeo = buildSteerableWheelGeo(spec, -1);
-    const rightWheelGeo = buildSteerableWheelGeo(spec, 1);
+    const leftWheelGeo = buildSteerableWheelGeo(spec, -1, look.style || 0);
+    const rightWheelGeo = buildSteerableWheelGeo(spec, 1, look.style || 0);
     const taxiWheelMat = createCarWheelMaterial({ wheelRadius: spec.wheelRadius, slot: this.paintSlot, style: look.style || 0 });
 
     const wheels = [];
@@ -1030,7 +1143,7 @@ class ThirdPersonControllerManager {
     for (const wc of wheelCoords) {
       const steerPivot = new THREE.Group();
       steerPivot.position.set(wc.side * spec.wheelX, spec.wheelRadius, wc.z);
-      const tire = new THREE.Mesh(wc.side < 0 ? leftWheelGeo : rightWheelGeo, taxiWheelMat);
+      const tire = carOwn(new THREE.Mesh(wc.side < 0 ? leftWheelGeo : rightWheelGeo, taxiWheelMat), true);
       tire.castShadow = true;
       tire.receiveShadow = true;
       steerPivot.add(tire);
@@ -1039,9 +1152,8 @@ class ThirdPersonControllerManager {
     }
 
     // 5. Ground contact shadow and paired headlight spotlights
-    const carShadowGeo = new THREE.PlaneGeometry(2.22, 5.05);
-    carShadowGeo.rotateX(-Math.PI * 0.5);
-    const carShadow = new THREE.Mesh(carShadowGeo, createContactShadowMaterial());
+    const axles = axleContact(spec);
+    const carShadow = carOwn(new THREE.Mesh(axles.geometry, createContactShadowMaterial({ axles })));
     carShadow.position.set(0, 0.02, 0.0);
     carShadow.renderOrder = 998;
     root.add(carShadow);
@@ -1077,7 +1189,7 @@ class ThirdPersonControllerManager {
     // a bike on its roof or hitch rack (car-bikes.js)
     if (look.rack) chassisPivot.add(carBikeGroup(look.kind, look.rack, look.bike === false ? null : look.bikeHex));
     // a kayak or a canoe on its roof, or what's on its bed, taken with it parked (car-cargo.js)
-    if (look.cargo && !look.rack && !look.deco) chassisPivot.add(carCargoGroup(look.kind, look.cargo, look.cargoHex));
+    if (look.cargo && !look.rack && !look.deco) chassisPivot.add(carCargoGroup(look.kind, look.cargo, look.cargoHex, look.cargoLost || 0));
     // a little flame from its exhausts on the nitrous, and a pop from them on the overrun (nos-flame.js)
     const nosFlames = nosOf(look) || POPS[look.kind] ? createNosFlames(spec) : null;
     if (nosFlames) chassisPivot.add(nosFlames);
@@ -1096,6 +1208,7 @@ class ThirdPersonControllerManager {
       wheelRadius: spec.wheelRadius || 0.35,
       mesh: root,
       chassisPivot,
+      cockpit,
       carState,
       headLights,
       wheels,
@@ -1125,7 +1238,7 @@ class ThirdPersonControllerManager {
       // its nitrous bottle, if it has one: how much is `left` (0..1) and how far it's `on` now, eased (updateCar)
       nos: nosOf(look), nosFlames,
       // the siren this car can sound (main.js toggleSiren), its light bar, and whether it's on now
-      sirenKind, lightbar, siren: false, contactShadow: carShadow,
+      sirenKind, lightbar, siren: false, axles, contactShadow: carShadow,
       // a pickup towing (trailers.js): its trailer, the name of the pair, the camera back to see the trailer
       ...(look.trailer ? { trailer: this.makeTrailer(look), rig: 'pickup', label: TRAILERS[look.trailer].name, mass: CAR_HANDLING[look.kind]?.mass + TRAILERS[look.trailer].mass * 0.5,
         cameraTargetOffset: new THREE.Vector3(0, 1.4, 0), chaseDistance: 13, chaseHeight: 4.2 } : {})
@@ -1157,7 +1270,7 @@ class ThirdPersonControllerManager {
     }
     const shadowGeo = new THREE.PlaneGeometry(TRACTOR.halfW * 2 + 0.3, TRACTOR.halfL * 2 + 0.4);
     shadowGeo.rotateX(-Math.PI * 0.5);
-    const shadow = new THREE.Mesh(shadowGeo, createContactShadowMaterial());
+    const shadow = carOwn(new THREE.Mesh(shadowGeo, createContactShadowMaterial()));
     shadow.position.set(0, 0.02, 0);
     shadow.renderOrder = 998;
     root.add(shadow);
@@ -1208,7 +1321,7 @@ class ThirdPersonControllerManager {
     }
     const shadowGeo = new THREE.PlaneGeometry(s.halfW * 2 + 0.3, s.halfL * 2 + 0.3);
     shadowGeo.rotateX(-Math.PI * 0.5);
-    const shadow = new THREE.Mesh(shadowGeo, createContactShadowMaterial());
+    const shadow = carOwn(new THREE.Mesh(shadowGeo, createContactShadowMaterial()));
     shadow.position.set(0, 0.02, s.mid);
     shadow.renderOrder = 998;
     mesh.add(shadow);
@@ -1437,16 +1550,18 @@ class ThirdPersonControllerManager {
     const spec = MOTO_SPECS[look.kind];
     const chassisPivot = new THREE.Group();
     root.add(chassisPivot);
+    const bmx = look.kind === 'bmx' ? new BmxRide(chassisPivot) : null;
+    const rolling = bmx?.frame || chassisPivot;
     const mat = this.motoMaterial(look.hex);
     // (each kind's shapes built once and kept: a second take of the same kind builds nothing)
     const shape = (key, make) => BIKE_SHAPES.get(key) ?? BIKE_SHAPES.set(key, make()).get(key);
     const body = new THREE.Mesh(shape(look.kind, () => buildMotoGeometry(spec, true, false)), mat);
     body.castShadow = body.receiveShadow = true;
-    chassisPivot.add(body);
+    rolling.add(body);
     // the player rides it themselves (their person posed on it, poseCharacters), in a helmet the bike's colour; it
     // shows only while they're on it
     const helmet = HELMET_OF[look.kind];
-    const riderMesh = helmet ? new THREE.Mesh(shape(`helmet:${helmet}`, () => buildHelmetGeometry(helmet)), mat) : new THREE.Group();
+    const riderMesh = helmet ? new THREE.Mesh(shape(`helmet:${helmet}`, () => buildHelmetGeometry(helmet, true)), mat) : new THREE.Group();
     riderMesh.castShadow = true;
     riderMesh.visible = false;
     this.scene.add(riderMesh);
@@ -1458,12 +1573,19 @@ class ThirdPersonControllerManager {
       const tire = new THREE.Mesh(shape(`${look.kind}:${front ? 'front' : 'rear'}`, () => buildMotoWheel(spec, front)), mat);
       tire.castShadow = tire.receiveShadow = true;
       steerPivot.add(tire);
-      chassisPivot.add(steerPivot);
+      rolling.add(steerPivot);
       wheels.push({ steerPivot, tire, isFront: front && !spec.side });
+    }
+    const frame = PEDALLED[look.kind];
+    const cranks = frame && crankSet(mat, frame.bracket, frame.crankLength);
+    if (cranks) {
+      carOwn(cranks.crankPivot, true);
+      for (const pedal of cranks.pedals) carOwn(pedal, true);
+      rolling.add(cranks.crankPivot);
     }
     const shadowGeo = new THREE.PlaneGeometry(0.8, spec.wb + 0.9);
     shadowGeo.rotateX(-Math.PI * 0.5);
-    const shadow = new THREE.Mesh(shadowGeo, createContactShadowMaterial());
+    const shadow = carOwn(new THREE.Mesh(shadowGeo, createContactShadowMaterial()));
     shadow.position.set(0, 0.02, 0);
     shadow.renderOrder = 998;
     root.add(shadow);
@@ -1477,29 +1599,34 @@ class ThirdPersonControllerManager {
       if (!old || old.parent) chassisPivot.add(spot, spot.target);
       headLights.push(spot);
     }
-    const nosFlames = (nosOf(look) || POPS[look.kind]) && BIKE_NOS_TIPS[look.kind] ? createNosFlames(spec, { tips: BIKE_NOS_TIPS[look.kind], scale: 0.75 }) : null;
+    const bikeDial = look.kind === 'superbike' ? (this._bikeDial ??= makeBikeDial()) : null;
+    if (bikeDial) chassisPivot.add(bikeDial.panel);
+    const seat = motoRiderPose(look.kind);
+    // Only this rider changes pose. The other riders of this kind share the cached seat.
+    const riderPose = spec.quiet ? seat : { ...seat, shoulder: [...seat.shoulder], head: [0, 0] };
+    const nosFlames = (nosOf(look) || POPS[look.kind]) && BIKE_NOS_TIPS[look.kind] ? createNosFlames(spec, { tips: BIKE_NOS_TIPS[look.kind], scale: look.kind === 'superbike' ? 1.18 : .75 }) : null;
     if (nosFlames) chassisPivot.add(nosFlames);
     if (!root.parent) this.scene.add(root);
-    const names = { sportbike: 'Sport Bike', cruiser: 'Cruiser', scooter: 'Scooter', touring: 'Touring Bike', adventure: 'Adventure Bike',
-      bicycle: 'Bicycle', ebike: 'E-Bike', escooter: 'E-Scooter', hoverboard: 'Hoverboard' };
+    const names = { superbike: 'Superbike', sportbike: 'Sport Bike', cruiser: 'Cruiser', scooter: 'Scooter', touring: 'Touring Bike', adventure: 'Adventure Bike',
+      bmx: 'BMX', bicycle: 'Bicycle', ebike: 'E-Bike', escooter: 'E-Scooter', hoverboard: 'Hoverboard' };
     return {
       type: 'car',
-      bike: true,
+      bike: true, bikeShadow: shadow, bikeDial,
       // pedals, a battery and a motor in a wheel hub: no gearbox and no revs to read
-      gears: !['bicycle', 'ebike', 'escooter', 'hoverboard'].includes(look.kind),
+      bmx, gears: !spec.quiet,
       quiet: !!spec.quiet,
       label: names[look.kind],
       // its own size against walls and cars, as traffic's two-wheelers have it (motorcycles.js), and its wheels'
       boxW: spec.halfWidth, boxL: spec.halfL, wheelRadius: spec.rr,
-      mesh: root, chassisPivot, riderMesh, riderPose: motoRiderPose(look.kind), carState: mat.userData.carState, headLights, wheels,
+      mesh: root, chassisPivot, cranks, pedalPhase: 0, riderMesh, riderPose, carState: mat.userData.carState, headLights, wheels,
       position: new THREE.Vector3(-19.2, 0.0, SPAWN_Z + 12), prevX: -19.2, prevZ: SPAWN_Z + 12,
       heading: Math.PI, speed: 0, vx: 0, vz: 0, angularVel: 0, pitchVel: 0, rollVel: 0, heaveY: 0, heaveVel: 0,
       lastCollisionSpark: null, steerAngle: 0, wheelSpin: 0,
-      // its nitrous, the sport bike's and the adventure bike's, and the flame from its can (nos-flame.js)
+      // Only the superbike has nitrous. A sport bike can still pop on the overrun.
       nos: nosOf(look), nosFlames,
       cameraTargetOffset: new THREE.Vector3(0, 0.9, 0),
-      chaseDistance: 4.8,
-      chaseHeight: 1.7,
+      chaseDistance: bmx ? 3.65 : look.kind === 'superbike' ? 3.91 : 4.8,
+      chaseHeight: look.kind === 'superbike' ? 1.53 : 1.7,
       drive: carDrive(look.kind)
     };
   }
@@ -1566,7 +1693,7 @@ class ThirdPersonControllerManager {
     const [hw, hl] = MACHINE_BOX[look.kind];
     const shadowGeo = new THREE.PlaneGeometry(hw * 2 + 0.3, hl * 2 + 0.4);
     shadowGeo.rotateX(-Math.PI * 0.5);
-    const shadow = new THREE.Mesh(shadowGeo, createContactShadowMaterial());
+    const shadow = carOwn(new THREE.Mesh(shadowGeo, createContactShadowMaterial()));
     shadow.position.set(0, 0.02, truck ? -0.1 : stairs ? 0.3 : 0);
     shadow.renderOrder = 998;
     root.add(shadow);
@@ -1610,114 +1737,25 @@ class ThirdPersonControllerManager {
     const leanPivot = new THREE.Group();
     root.add(leanPivot);
 
-    const frameMat = createCarPaintMaterial(0x0078e8);
-    const tireMat = new THREE.MeshStandardNodeMaterial({
-      color: 0x181a1e,
-      roughness: 0.60
-    });
-    const chromeMat = new THREE.MeshStandardNodeMaterial({
-      color: 0xe0e8f0,
-      roughness: 0.16,
-      metalness: 0.78
-    });
-    const shortsMat = new THREE.MeshStandardNodeMaterial({
-      color: 0x1c2028,
-      roughness: 0.55
-    });
-    const helmetMat = new THREE.MeshStandardNodeMaterial({
-      color: 0xf4f7fb,
-      emissive: 0x181c22,
-      roughness: 0.22,
-      metalness: 0.25
-    });
-
-    const wheelTorusGeo = new THREE.TorusGeometry(0.35, 0.038, 12, 24);
-    wheelTorusGeo.rotateY(Math.PI * 0.5);
-    const rimTorusGeo = new THREE.TorusGeometry(0.31, 0.018, 8, 24);
-    rimTorusGeo.rotateY(Math.PI * 0.5);
-
-    const frontWheel = new THREE.Mesh(wheelTorusGeo, tireMat);
-    frontWheel.add(new THREE.Mesh(rimTorusGeo, chromeMat));
-    frontWheel.position.set(0, 0.38, 0.58);
-    leanPivot.add(frontWheel);
-
-    const rearWheel = new THREE.Mesh(wheelTorusGeo, tireMat);
-    rearWheel.add(new THREE.Mesh(rimTorusGeo, chromeMat));
-    rearWheel.position.set(0, 0.38, -0.58);
-    leanPivot.add(rearWheel);
-
-    // Rear red LED safety strobe on seatpost
-    const tailLed = new THREE.Mesh(
-      new THREE.SphereGeometry(0.032, 8, 8),
-      new THREE.MeshBasicNodeMaterial({ color: 0xff1e26 })
-    );
-    tailLed.position.set(0, 0.86, -0.32);
-    leanPivot.add(tailLed);
-
-    // the frame's three tubes as one mesh, and the fork and bars as another (fewer draws for the bike every frame)
-    const frame = new THREE.Mesh(mergeGeometries([
-      new THREE.CylinderGeometry(0.022, 0.022, 0.72, 10).rotateX(Math.PI * 0.46).translate(0, 0.78, 0.04), // top tube
-      new THREE.CylinderGeometry(0.026, 0.026, 0.78, 10).rotateX(Math.PI * 0.28).translate(0, 0.58, 0.16), // down tube
-      new THREE.CylinderGeometry(0.022, 0.022, 0.64, 10).rotateX(-0.22).translate(0, 0.66, -0.22) // seat tube
-    ]), frameMat);
-    leanPivot.add(frame);
-
-    const saddle = new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.16, 8, 10), shortsMat);
-    saddle.rotation.x = Math.PI * 0.5;
-    saddle.scale.set(1.15, 1.0, 0.55);
-    saddle.position.set(0, 0.96, -0.28);
-    leanPivot.add(saddle);
-
-    const forkAndBars = new THREE.Mesh(mergeGeometries([
-      new THREE.CylinderGeometry(0.02, 0.016, 0.68, 10).rotateX(-0.24).translate(0, 0.68, 0.48), // fork
-      new THREE.CylinderGeometry(0.018, 0.018, 0.48, 10).rotateZ(Math.PI * 0.5).translate(0, 0.98, 0.40) // handlebar
-    ]), chromeMat);
-    leanPivot.add(forkAndBars);
-
-    // Pedal cranks at the bottom bracket (they turn with the pedal phase, the pedals stay level)
-    const bikeFrame = {
-      seat: new THREE.Vector3(0, 0.98, -0.28),
-      bars: new THREE.Vector3(0, 0.98, 0.4),
-      gripHalf: 0.22,
-      bracket: new THREE.Vector3(0, 0.34, -0.145),
-      crankLength: 0.17
-    };
-    const crankPivot = new THREE.Group();
-    crankPivot.position.copy(bikeFrame.bracket);
-    const crankGeo = new THREE.BoxGeometry(0.016, bikeFrame.crankLength, 0.03).translate(0, -bikeFrame.crankLength / 2, 0);
-    const pedalGeo = new THREE.BoxGeometry(0.09, 0.018, 0.07);
-    const pedals = [];
-    for (const side of [1, -1]) {
-      const arm = new THREE.Group();
-      arm.rotation.x = side > 0 ? 0 : Math.PI;
-      const crank = new THREE.Mesh(crankGeo, chromeMat);
-      crank.position.x = side * 0.065;
-      const pedal = new THREE.Mesh(pedalGeo, tireMat);
-      pedal.position.set(side * 0.1, -bikeFrame.crankLength, 0);
-      arm.add(crank, pedal);
-      crankPivot.add(arm);
-      pedals.push(pedal);
-    }
-    leanPivot.add(crankPivot);
+    const { frontWheel, rearWheel, bikeFrame, crankPivot, pedals } = playerBicycle(leanPivot);
 
     // Skinned rider (see pedestrians.js), posed every frame with its hands on the grips and feet on the pedals; the
     // helmet rides on its head
     const riderCrowd = new PersonCrowd(1, { farDistance: Infinity });
     riderCrowd.meshes.forEach((m) => this.scene.add(m));
     const riderRig = new PersonRig(PLAYER_LOOK); // the player themselves, as dressed on foot
-    const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.125, 14, 12), helmetMat);
-    helmet.scale.set(0.95, 0.68, 1.28);
+    const helmet = new THREE.Mesh(buildHelmetGeometry('bike'), createMotoMaterial(0xe6ecee));
+    helmet.receiveShadow = helmet.castShadow = true;
     this.scene.add(helmet);
 
-    const bikeShadowGeo = new THREE.PlaneGeometry(0.85, 2.25);
-    bikeShadowGeo.rotateX(-Math.PI * 0.5);
-    const bikeShadow = new THREE.Mesh(bikeShadowGeo, createContactShadowMaterial());
-    bikeShadow.position.set(0, 0.02, 0.0);
+    const patches = [-HALF_BASE, HALF_BASE].map(z =>
+      new THREE.PlaneGeometry(.26, .51).rotateX(-Math.PI * .5).translate(0, .013, z));
+    const bikeShadow = carOwn(new THREE.Mesh(mergeGeometries(patches), createContactShadowMaterial({ round: true, foot: true })));
     bikeShadow.renderOrder = 998;
     root.add(bikeShadow);
 
     const headLight = new THREE.SpotLight(0xf2f7ff, 0, 20, 0.34, 0.76, 1.25);
-    headLight.position.set(0, 1.32, 0.62);
+    headLight.position.set(0, 1.004, 0.573);
     headLight.target.position.set(0, 0.0, 7.6);
     leanPivot.add(headLight, headLight.target);
 
@@ -1728,6 +1766,7 @@ class ThirdPersonControllerManager {
       label: 'Cyclist',
       mesh: root,
       leanPivot,
+      contactShadow: bikeShadow,
       frontWheel,
       rearWheel,
       crankPivot,
@@ -1841,7 +1880,7 @@ class ThirdPersonControllerManager {
       const mat = createLoftedCarMaterial(spec, 0x808080, { slot: this.paintSlot ??= ++paintSlots });
       const group = new THREE.Group();
       group.add(new THREE.Mesh(buildCarGeometry(spec, false), mat));
-      group.add(new THREE.Mesh(buildSteerableWheelGeo(spec, 1), createCarWheelMaterial({ wheelRadius: spec.wheelRadius, slot: this.paintSlot })));
+      group.add(new THREE.Mesh(buildSteerableWheelGeo(spec, 1, 0), createCarWheelMaterial({ wheelRadius: spec.wheelRadius, slot: this.paintSlot })));
       group.updateMatrixWorld(true);
       yield group;
     }
@@ -1860,8 +1899,6 @@ class ThirdPersonControllerManager {
     const car = this.entities.car;
     if (look?.kind) look = { ...look, kind: kindNow(look.kind) }; // (a look saved under a kind's old name)
     if (!look || !(BODY_SPECS[look.kind] || MOTO_SPECS[look.kind] || MACHINES[look.kind] || SPECIALS[look.kind] || look.kind === 'semi')) return;
-    // a fast car taken for the first time has a bottle or not, and keeps it (carLook.nos)
-    if (NOS_KINDS.has(look.kind) && look.nos === undefined) look = { ...look, nos: isOwnCar(look) || Math.random() < 1 / 3 };
     // (a train they had is left where it stands: railways.js)
     if (car.train) this.leaveTrain();
     const root = car.mesh;
@@ -1876,7 +1913,7 @@ class ThirdPersonControllerManager {
         child.receiveShadow = true;
       }
     });
-    this.carLook = { kind: look.kind, hex: look.hex, style: look.style ?? 0, ...(look.deco ? { deco: look.deco } : {}), ...(look.rack ? { rack: look.rack, bikeHex: look.bikeHex, bike: look.bike !== false } : {}), ...(look.cargo && !look.rack && !look.deco ? { cargo: look.cargo, cargoHex: look.cargoHex } : {}), ...(look.trailer ? { trailer: look.trailer, thex: car.trailer?.thex } : {}), ...(NOS_KINDS.has(look.kind) ? { nos: !!look.nos } : {}) };
+    this.carLook = { kind: look.kind, hex: look.hex, style: look.style ?? 0, ...(look.deco ? { deco: look.deco } : {}), ...(look.rack ? { rack: look.rack, bikeHex: look.bikeHex, bike: look.bike !== false } : {}), ...(look.cargo && !look.rack && !look.deco ? { cargo: look.cargo, cargoHex: look.cargoHex, ...(look.cargoLost ? { cargoLost: look.cargoLost } : {}) } : {}), ...(look.trailer ? { trailer: look.trailer, thex: car.trailer?.thex } : {}), ...(NOS_KINDS.has(look.kind) ? { nos: !!look.nos } : {}) };
     root.position.copy(position);
     root.rotation.y = heading;
     root.updateMatrixWorld(true);
@@ -1884,20 +1921,43 @@ class ThirdPersonControllerManager {
 
   // The car's body taken off its root, and what went only with that kind of vehicle forgotten (restyleCar, boardTrain)
   stripCar(car) {
+    this.finishDoor();
+    if (car.fall) standBike(car);
     const root = car.mesh;
-    for (const spot of car.headLights || []) { spot.removeFromParent(); spot.target.removeFromParent(); }
+    // (what was made for it alone let go: its body's and wheels' shapes, its shadow, its plate)
+    const gone = new Set();
+    // The shared city fleet still uses the coach vertices. Only its
+    // instance matrices, lamp and control buffers belong to this bus.
+    if (car.busState) {
+      gone.add(car.busState);
+      if (car.cab) gone.add(car.cab.motion);
+    }
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      if (car.busState && o.isInstancedMesh) gone.add(o);
+      if (o.geometry?.userData.carOwned) gone.add(o.geometry);
+      if (o.material?.userData?.carOwned) gone.add(o.material);
+    });
+    for (const x of gone) x.dispose();
+    // The old chassis comes off with its lamps. The next chassis reparents the pair
+    // only if they were attached (lower tiers remove them).
+    for (const spot of car.headLights || []) if (!spot.parent) spot.target.removeFromParent();
     for (const child of [...root.children]) root.remove(child);
     // what only a bike has goes with it, so a car after a bike neither leans like one nor throws its driver
     car.riderMesh?.removeFromParent();
     // (and a trailer only behind what's towing it)
     this.dropTrailer(car);
     delete car.trailer; delete car.rig; delete car.mass;
+    clearLogContact(car);
+    delete car.cockpit; delete car.axles; delete car._tilt;
+    car.bikeDial?.panel.removeFromParent();
+    delete car.bmx; delete car.bikeDial; delete car.cranks; delete car.pedalPhase;
     // (and a car always shows its gear and revs, whatever had none before it)
-    delete car.bike; delete car.quiet; delete car.riderMesh; delete car.riderPose; delete car.machine; delete car.boxW; delete car.boxL; delete car.gears;
+    delete car.bike; delete car.bikeShadow; delete car.wheelieDistance; delete car.wheelieTime; delete car.wheelieCounting; delete car.quiet; delete car.riderMesh; delete car.riderPose; delete car.machine; delete car.boxW; delete car.boxL; delete car.gears;
     delete car.carts; delete car.cartsFrom; delete car._cartsAt; // (a tug's carts: poseCarts)
     // (and what's only a special vehicle's: special-vehicles.js)
     car.lifted?.mesh.removeFromParent();
-    for (const k of ['special', 'lifted', 'lift', 'liftUp', 'corners', 'allTerrain', 'tumbleK', '_wasAir', '_airSpeed', 'busState']) delete car[k];
+    for (const k of ['special', 'lifted', 'lift', 'liftUp', 'corners', 'allTerrain', 'tumbleK', '_wasAir', '_airSpeed', 'busState', 'cab']) delete car[k];
     // (and the last one's burnout, wheelie and pops: what a heavy machine or a semi, with no bottle, never has)
     for (const k of ['burnout', 'rearSpin', 'spinSpeed', 'wheelie', 'wheelieVel', 'wheelieShown', 'wheelieClock', 'pops', 'popRowdy',
       'popClock', 'popQueue', 'popHeld', 'popFromNos', 'sinceHard', 'lastThrottle', 'thumps']) delete car[k];
@@ -1918,6 +1978,16 @@ class ThirdPersonControllerManager {
     const chassisPivot = new THREE.Group();
     car.mesh.add(chassisPivot);
     rail.take(t, back);
+    // Move the existing pair to the lead end. The next car restores
+    // their regular position and aim in placeVehicleHeadlight.
+    const nose = t.cars[0].cab;
+    car.headLights?.forEach((spot, i) => {
+      if (!spot.parent) return;
+      const side = i ? 1 : -1;
+      spot.position.set(side * .88, 1.83, nose + .18);
+      spot.target.position.set(side * .24, .31, nose + 14);
+      chassisPivot.add(spot, spot.target);
+    });
     Object.assign(car, { train: t, label: t.label.replace(/\b\w/g, (ch) => ch.toUpperCase()), chassisPivot, wheels: [], carState: null, contactShadow: null, nos: null, nosFlames: null, drive: null,
       gears: false, boxW: 1.55, boxL: 3, wheelRadius: 0.46, mass: 120000, airborne: false, vy: 0, flightTime: 0, coasting: false, tumble: null,
       cameraTargetOffset: new THREE.Vector3(0, 4.4, 0), chaseDistance: 26, chaseHeight: 8.5 });
@@ -1983,9 +2053,12 @@ class ThirdPersonControllerManager {
     ent.prevX = ent.position.x;
     ent.prevZ = ent.position.z;
     ent.speed = ent.vx = ent.vz = ent.angularVel = ent.steerAngle = 0;
-    ent.pitchVel = ent.rollVel = ent.heaveY = ent.heaveVel = 0;
+    ent.treeJolt = ent.pitchVel = ent.rollVel = ent.heaveY = ent.heaveVel = 0;
+    clearLogContact(ent);
     ent.chassisPivot.rotation.x = ent.chassisPivot.rotation.z = 0;
-    ent.wheelie = ent.wheelieVel = ent.wheelieShown = 0;
+    ent.wheelie = ent.wheelieVel = ent.wheelieShown = ent.wheelieDistance = ent.wheelieTime = 0;
+    ent.wheelieCounting = false;
+    ent.bmx?.reset();
     ent.burnout = ent.spinSpeed = 0;
     // (the nitrous shut, and its flame out)
     if (ent.nos) { ent.nos.on = 0; ent.nos.wanted = ent.nos.closed = false; }
@@ -2009,53 +2082,9 @@ class ThirdPersonControllerManager {
     const tiltPivot = new THREE.Group();
     root.add(tiltPivot);
 
-    const hullMat = createCarPaintMaterial(0xc8372a);
-    const deckMat = createCarPaintMaterial(0xe0533a);
-    const darkMat = new THREE.MeshStandardNodeMaterial({ color: 0x15171a, roughness: 0.75 });
-    const shaftMat = new THREE.MeshStandardNodeMaterial({ color: 0x2a2d33, roughness: 0.4, metalness: 0.5 });
-    const bladeMat = new THREE.MeshStandardNodeMaterial({ color: 0xf2c230, roughness: 0.45 });
-
-    // The hull and deck: halves of a long ellipsoid, narrowed to points at the bow and stern and rising a little there
-    const L = 1.85, B = 0.36;
-    const shape = (geo, height) => {
-      const pos = geo.attributes.position;
-      for (let i = 0; i < pos.count; i++) {
-        const t = Math.min(1, Math.abs(pos.getZ(i)));
-        pos.setXYZ(i, pos.getX(i) * B * (1 - 0.55 * t * t), pos.getY(i) * height * (1 - 0.25 * t * t) + 0.1 + 0.09 * t ** 3, pos.getZ(i) * L);
-      }
-      geo.computeVertexNormals();
-      return geo;
-    };
-    const hull = new THREE.Mesh(shape(new THREE.SphereGeometry(1, 28, 8, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), 0.2), hullMat);
-    const deck = new THREE.Mesh(shape(new THREE.SphereGeometry(1, 28, 6, 0, Math.PI * 2, 0, Math.PI / 2), 0.12), deckMat);
-    const cockpit = new THREE.Mesh(new THREE.CircleGeometry(1, 24).rotateX(-Math.PI / 2).scale(0.23, 1, 0.37), darkMat);
-    cockpit.position.set(0, 0.232, -0.12);
-    const coaming = new THREE.Mesh(new THREE.TorusGeometry(1, 0.08, 6, 28).rotateX(Math.PI / 2).scale(0.24, 0.3, 0.38), darkMat);
-    coaming.position.set(0, 0.236, -0.12);
-    tiltPivot.add(hull, deck, cockpit, coaming);
-
-    // The paddle: a shaft across the paddler's lap with a blade at each end, turned about by the stroke (see updateKayak)
-    const paddle = new THREE.Group();
-    paddle.position.set(0, 0.58, 0.16);
-    paddle.add(new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 2.1, 8).rotateZ(Math.PI / 2), shaftMat));
-    // each blade a touring paddle's: narrow at the throat on the shaft, flaring to a broad rounded tip, a little
-    // asymmetric (the top edge longer), with softened edges
-    const outline = new THREE.Shape();
-    outline.moveTo(0, -0.022);
-    outline.bezierCurveTo(0.12, -0.03, 0.2, -0.078, 0.3, -0.082);
-    outline.bezierCurveTo(0.42, -0.086, 0.47, -0.05, 0.47, 0.0);
-    outline.bezierCurveTo(0.47, 0.06, 0.41, 0.092, 0.3, 0.09);
-    outline.bezierCurveTo(0.18, 0.088, 0.1, 0.03, 0, 0.022);
-    outline.closePath();
-    const bladeGeo = new THREE.ExtrudeGeometry(outline, { depth: 0.006, bevelEnabled: true, bevelThickness: 0.003, bevelSize: 0.004, bevelSegments: 2, curveSegments: 10 })
-      .translate(0, 0, -0.003);
-    for (const end of [1, -1]) {
-      const blade = new THREE.Mesh(bladeGeo, bladeMat);
-      blade.position.x = end * 0.8;
-      if (end < 0) blade.rotation.y = Math.PI;
-      paddle.add(blade);
-    }
-    tiltPivot.add(paddle);
+    const touring = touringKayak();
+    const paddle = touring.paddle;
+    tiltPivot.add(touring.group);
 
     // A pedal boat from the Gallup Park livery (gallup-livery.js), worn instead of the kayak when one's taken there
     const pedal = pedalBoatGeometry();
@@ -2076,9 +2105,10 @@ class ThirdPersonControllerManager {
     paddlerCrowd.meshes.forEach((m) => this.scene.add(m));
     const paddlerRig = new PersonRig(PLAYER_LOOK);
 
-    const kayakShadowGeo = new THREE.PlaneGeometry(0.9, 3.9);
+    const kayakShadowGeo = new THREE.PlaneGeometry(1, 1);
     kayakShadowGeo.rotateX(-Math.PI * 0.5);
-    const kayakShadow = new THREE.Mesh(kayakShadowGeo, createContactShadowMaterial());
+    const kayakShadow = carOwn(new THREE.Mesh(kayakShadowGeo, createContactShadowMaterial({ round: true })));
+    kayakShadow.scale.set(1.3, 1, 4.25);
     kayakShadow.position.set(0, 0.015, 0);
     kayakShadow.renderOrder = 998;
     root.add(kayakShadow);
@@ -2098,7 +2128,8 @@ class ThirdPersonControllerManager {
       mesh: root,
       tiltPivot,
       paddle,
-      kayakParts: [hull, deck, cockpit, coaming, paddle],
+      touring,
+      kayakShadow,
       pedalBoat,
       pedalWheel,
       boat: 'kayak',
@@ -2132,7 +2163,11 @@ class ThirdPersonControllerManager {
     const k = this.entities.kayak;
     k.boat = kind === 'paddleboat' || kind === 'motorboat' || OPEN_BOATS.includes(kind) ? kind : 'kayak';
     const pedal = k.boat === 'paddleboat', motor = k.boat === 'motorboat', open = OPEN_BOATS.includes(k.boat);
-    for (const o of k.kayakParts) o.visible = k.boat === 'kayak';
+    k.touring.group.visible = k.boat === 'kayak';
+    // Match the contact shadow to the waterline of the current boat.
+    const [beam, length] = { tube: [1.72, 1.72], canoe: [1.43, 5.4], rowboat: [2, 4.45],
+      motorboat: [2.84, 6.9], paddleboat: [2.2, 3.25] }[k.boat] ?? [1.3, 4.25];
+    k.kayakShadow.scale.set(beam, 1, length);
     k.openBoats ??= {};
     if (open && !k.openBoats[k.boat]) {
       k.openBoats[k.boat] = buildOpenBoat(k.boat);
@@ -2146,13 +2181,8 @@ class ThirdPersonControllerManager {
     }
     if (k.boat === 'kayak') {
       // a kayak thrown off a car into the river and got into keeps its own color; else the player's own red
-      const kh = hex ?? null;
-      if (k.kayakHex !== kh) {
-        k.kayakHex = kh;
-        k.kayakParts[0].material = createCarPaintMaterial(kh ?? 0xc8372a);
-        k.kayakParts[1].material = createCarPaintMaterial(kh == null ? 0xe0533a : new THREE.Color(kh).offsetHSL(0, 0, 0.08).getHex());
-      }
-      k.boatHex = kh ?? undefined;
+      k.touring.recolor(hex);
+      k.boatHex = hex ?? undefined;
     }
     k.pedalBoat.visible = pedal;
     if (open) k.seat.copy(k.open.seat);
@@ -2195,14 +2225,155 @@ class ThirdPersonControllerManager {
     return riverFlow(x, z, flow) ? Math.atan2(flow.x, flow.z) : fallback;
   }
 
+  beginPickup(slot) {
+    this.cycleMove = startPickup(this, slot);
+  }
+
+  finishDoor() {
+    this.cycleMove = null;
+    if (this.doorMove) this.doorMove.swing(0);
+    this.doorMove = null;
+  }
+
+  // Sweep the panel in small increments. Even a long coupe's tip
+  // advances less than the strip width. The knees need the full
+  // arc to clear the panel in a narrow door.
+  doorClearance(car, door) {
+    const { x, y, z } = car.position, s = Math.sin(car.heading), c = Math.cos(car.heading);
+    const hx = x + c * door.x + s * door.front, hz = z - s * door.x + c * door.front;
+    const near = this.nearColliders(hx, hz, door.width + .2);
+    const half = door.width * .5;
+    const step = Math.min(1.19, Math.max(.97, 1.31 - (door.width - .8) * .48)) / 10;
+    for (let i = 1; i <= 10; i++) {
+      const angle = car.heading - door.side * i * step;
+      const body = collisionBody('car', 0, angle, 0, { boxW: .117, boxL: half });
+      body.bottom = door.base;
+      body.top = car.cockpit.layout.top;
+      for (const k of near) {
+        if (this._carStanding?.has(k) || isStadium(k)) continue;
+        if (buildingContact(k, hx - body.sin * half, y, hz - body.cos * half, body)) return 0;
+      }
+    }
+    return 10 * step;
+  }
+
+  // Check a narrow, chest-high passage between the person and the
+  // vehicle. The box test catches thin walls even when both ends are clear.
+  clearAccess(from, x, y, z, ignore = null, walking = false) {
+    if (Math.abs(y - from.y) > 2.2) return false;
+    const dx = x - from.x, dz = z - from.z, half = Math.hypot(dx, dz) * .5;
+    if (half < .05) return true;
+    const path = collisionBody('car', 0, Math.atan2(dx, dz), 0, { boxW: walking ? .24 : .1, boxL: half });
+    path.bottom = walking ? .12 : .65;
+    path.top = walking ? 1.72 : 1.32;
+    const cx = from.x + dx * .5, cz = from.z + dz * .5, cy = (from.y + y) * .5;
+    const inBowl = carSurface(cx, cz) !== null;
+    for (const c of this.nearColliders(cx, cz, half + path.hx)) {
+      if (c === ignore || c.stepOn || c.knock?.down || (!walking && (c.knock || c.fixedTree)) || this._personStanding?.has(c) || (inBowl && isStadium(c))) continue;
+      if (buildingContact(c, cx, cy, cz, path)) return false;
+    }
+    return true;
+  }
+
+  // Check the whole handlebar width from the mounting point to
+  // the end of a short forward or reverse run.
+  bikeClear(x, z, yaw, kind, reach = 0, width = 0) {
+    const s = MOTO_SPECS[kind];
+    rackBounds.boxW = width || s.halfWidth;
+    rackBounds.boxL = s.halfL + Math.abs(reach) * .5;
+    const body = collisionBody('car', 0, yaw, .012, rackBounds, rackBody);
+    x += body.sin * reach * .5;
+    z += body.cos * reach * .5;
+    const y = this.getGroundHeight(x, z, 'car');
+    for (const c of this.nearColliders(x, z, body.hz + .5)) {
+      if (!c.stepOn && buildingContact(c, x, y, z, body)) return false;
+    }
+    return true;
+  }
+
+  // A trip that ends on foot keeps the player's actual vehicle within walking
+  // distance. Leave oversized rigs and trailers where they are if they won't fit.
+  parkForVisit(at, traffic, life, still = []) {
+    const car = this.entities.car;
+    if (!car.leftEmpty || car.train || car.machine || car.trailer || car.lifted || car.boxL > 3.1 || car.boxW > 1.22) return false;
+    const bays = this.parkedCars.visitStalls(at.x, at.z);
+    const distance = s => (s.x - at.x) ** 2 + (s.z - at.z) ** 2;
+    bays.sort((a, b) => distance(a) - distance(b));
+    const test = Object.create(car);
+    for (const bay of bays) {
+      const { x, z, yaw } = bay;
+      if (bay.occ || life.reserved(bay) || distance(bay) < 25 || dogParkAt(x, z) || riverDepth(x, z) > .03) continue;
+      if (traffic.nearestCar(x, z, 4.8)) continue;
+      const y = this.getGroundHeight(x, z, 'car', -Infinity);
+      const body = collisionBody('car', .65, yaw, .1, car);
+      const reach = Math.hypot(body.hx, body.hz);
+      if (this.nearColliders(x, z, reach, false).some(c => !c.stepOn && buildingContact(c, x, y, z, body))) continue;
+      if (still.some(b => b !== car && b.position && Math.abs(b.position.y - y) < 2 &&
+        Math.hypot(b.position.x - x, b.position.z - z) < reach + Math.hypot(b.boxW || 1, b.boxL || 2))) continue;
+      test.position = { x, y, z };
+      test.heading = yaw;
+      if (!this.carExit(test)) continue;
+
+      if (car.fall) standBike(car);
+      car.position.set(x, y, z);
+      car.heading = yaw;
+      car.airborne = car.coasting = false;
+      car.tumble = null;
+      this.stopCar(car);
+      this._carStanding?.clear();
+      car.mesh.position.copy(car.position);
+      car.mesh.rotation.set(0, yaw, 0);
+      car.mesh.updateMatrixWorld(true);
+      return true;
+    }
+    return false;
+  }
+
+  // Try a normal exit before committing a mode change. Every sample
+  // starts on the driver's level, even if the last walk was downstairs.
+  carExit(v, stand = null) {
+    const at = v.position;
+    const shape = collisionBody('person', .48, 0, .05);
+    const roof = at.y > this.getGroundHeight(at.x, at.z, 'person', at.y) + 1.5;
+    const afloat = riverDepth(at.x, at.z) > .08 && at.y < (waterLevel(at.x, at.z) ?? -Infinity);
+    const floorAt = (x, z) => {
+      let y = this.getGroundHeight(x, z, 'person', at.y);
+      if (roof) y = Math.max(y, this.personRoof(x, z, at.y));
+      if (Math.abs(y - at.y) > 1.2 || this.parking?.ceiling?.(x, z, y) < y + shape.top) return null;
+      if (!afloat && riverDepth(x, z) > .08 && y < (waterLevel(x, z) ?? -Infinity)) return null;
+      const inBowl = carSurface(x, z) !== null;
+      for (const c of this.nearColliders(x, z, 3)) {
+        if ((inBowl && isStadium(c)) || (roof && this._personStanding.has(c))) continue;
+        if (buildingContact(c, x, y, z, shape)) return null;
+      }
+      return this.clearAccess(at, x, y, z) ? y : null;
+    };
+    const atPoint = ({ x, z }) => {
+      const y = floorAt(x, z);
+      return y === null ? null : { x, y, z };
+    };
+    if (stand) return atPoint(stand);
+    // Reversing mid-entry must step back out on the very same side,
+    // provided that place is still clear.
+    const entry = this.doorMove;
+    if (entry && !entry.out && v.cockpit === entry.cockpit && !afloat) {
+      const back = atPoint(entry.feet);
+      if (back) return { ...back, heading: entry.heading };
+    }
+    const spot = stepOut(v, floorAt, side => this.doorClearance(v, doorLayout(v.cockpit, side)));
+    if (spot && afloat) spot.wet = spot.y < (waterLevel(spot.x, spot.z) ?? -Infinity);
+    if (!spot && roof) this._personStanding?.clear();
+    return spot;
+  }
+
   // On foot beside what the player was in: the car's driver's side (or the other, or behind or in front of it), the
   // bike's or the helicopter's side; out of a boat onto a dock or bank within a step, else into the water beside it
-  placePersonBeside(v) {
+  placePersonBeside(v, exit = null) {
     const p = this.entities.person;
     const shape = collisionBody('person', 0.48, 0, 0.05);
     // (up a parking structure, beside it on the same deck)
     p.position.y = v.position.y;
-    const decked = this.parking?.inside(v.position.x, v.position.z) && v.position.y > groundHeight(v.position.x, v.position.z) + 2;
+    const decked = this.parking?.inside?.(v.position.x, v.position.z) && v.position.y > groundHeight(v.position.x, v.position.z) + 2;
     const free = (x, z) => {
       if (riverDepth(x, z) > 0.02 && !(this.livery?.dockTop(x, z) > -Infinity) && !(this.docks?.dockTop(x, z) > -Infinity)) return false;
       const y = this.getGroundHeight(x, z, 'person');
@@ -2213,7 +2384,9 @@ class ThirdPersonControllerManager {
     };
     const sn = Math.sin(v.heading), cs = Math.cos(v.heading);
     let spot = null;
-    if (v.type === 'kayak') {
+    if (v.type === 'car' && !v.train && !v.airborne && !v.tumble) {
+      spot = exit || this.carExit(v);
+    } else if (v.type === 'kayak') {
       // a dock or the bank within a step of the boat is climbed out onto
       for (let r = v.boat === 'motorboat' ? 1.8 : 1.2; r <= (v.boat === 'motorboat' ? 4.4 : 3) && !spot; r += 0.6) {
         for (let i = 0; i < 24; i++) {
@@ -2249,15 +2422,22 @@ class ThirdPersonControllerManager {
         if (free(x, z)) { spot = { x, z }; break; }
       }
     }
-    const heading = v.type === 'kayak' && spot && !spot.wet ? Math.atan2(spot.x - v.position.x, spot.z - v.position.z) : v.heading;
+    const heading = v.type === 'kayak' && spot && !spot.wet
+      ? Math.atan2(spot.x - v.position.x, spot.z - v.position.z) : spot?.heading ?? v.heading;
     if (!spot) {
-      this.teleportActiveTo(v.position.x, v.position.z, heading);
+      this.teleportActiveTo(v.position.x, v.position.z, heading, v.position.y);
       return;
     }
-    p.position.set(spot.x, spot.roof ?? this.getGroundHeight(spot.x, spot.z, 'person'), spot.z);
+    p.position.set(spot.x, spot.y ?? spot.roof ?? this.getGroundHeight(spot.x, spot.z, 'person'), spot.z);
     p.heading = heading;
     p.speed = 0;
     p.verticalVel = 0;
+    p.jumping = false;
+    p.jumpPrep = 0;
+    p.swimming = false;
+    p.grounded = true;
+    p.prevX = spot.x;
+    p.prevZ = spot.z;
     if (spot.wet) {
       // in over their head they go under a little and bob up swimming (updatePerson's swim)
       const level = waterLevel(spot.x, spot.z);
@@ -2265,7 +2445,7 @@ class ThirdPersonControllerManager {
         p.position.y = Math.max(p.position.y, level - 1.3);
         p.swimming = true;
         p.grounded = false;
-        log('[swim] over the side of the boat');
+        log('[swim] over the side');
       }
     }
     p._charHidden = false;
@@ -2291,7 +2471,7 @@ class ThirdPersonControllerManager {
     }
     // (and from one in the air or going over, at any speed: out of its door where it is, not set down on the ground)
     // (never off a train: it's stopped first, enterOrExit)
-    if (mode === 'car' && v.train) return null;
+    if (this.dog?.riding || (mode === 'car' && v.train)) return null;
     if (mode === 'car' && (v.airborne || v.tumble || Math.hypot(v.speed, v.vx || 0, v.vz || 0) > EXIT_SPEED)) return 'thrown';
     return null;
   }
@@ -2300,6 +2480,7 @@ class ThirdPersonControllerManager {
   enterOrExit(parked = null, traffic = null, peek = false) {
     const mode = this.activeMode;
     const p = this.entities.person;
+    if (mode === 'dog') return this.dog.passenger.nearest();
     if ((p.fallen || p.chute) && mode === 'person') return null;
     if (mode !== 'person') {
       if (peek) return null;
@@ -2312,6 +2493,13 @@ class ThirdPersonControllerManager {
       // out the door at its speed, and it rolls on without anyone (bailOut)
       const jump = this.exitJump();
       if (jump) { p.riding = mode; return { mode: 'person', jump }; }
+      const car = mode === 'car' && !v.train;
+      if (this.dog?.riding && (v.airborne || v.tumble)) return null;
+      const exit = car ? this.carExit(v) : null;
+      if (car && !exit) {
+        this.onExitBlocked?.();
+        return null;
+      }
       // down from a train's cab only once it's stopped or all but (main.js says so), and it stands there on its brakes
       if (mode === 'car' && v.train) {
         if (Math.abs(v.train.v) > TRAIN_STEP_DOWN) return null;
@@ -2321,11 +2509,11 @@ class ThirdPersonControllerManager {
       if (mode === 'car') this.stopCar(v);
       if (mode === 'helicopter') v.verticalSpeed = 0;
       // alongside a kayaker or a tuber on the river: theirs is taken over, as from the bank (river-people.js)
-      const drifting = mode === 'kayak' && !v.beached ? this.riverPeople?.nearest?.(v.position.x, v.position.z, v.boat === 'motorboat' ? 2.6 : 2) : null;
+      const drifting = mode === 'kayak' && !v.beached && !this.dog?.riding ? this.riverPeople?.nearest?.(v.position.x, v.position.z, v.boat === 'motorboat' ? 2.6 : 2) : null;
       if (drifting) return { mode: 'kayak', river: drifting };
       if (mode === 'kayak') v.driftX = v.driftZ = v.turnVel = 0;
       p.riding = mode;
-      return { mode: 'person' };
+      return { mode: 'person', exit };
     }
     let best = null, score = Infinity;
     // what the player faces counts as nearer, what's behind them farther: of two cars in reach, the one ahead is taken
@@ -2334,18 +2522,22 @@ class ThirdPersonControllerManager {
       const dx = x - p.position.x, dz = z - p.position.z, d = Math.hypot(dx, dz);
       return d < 0.3 ? 1 : 1 - 0.45 * ((dx * fs + dz * fc) / d);
     };
-    const consider = (m, x, z, reach, car = null) => {
+    const consider = (m, at, reach, car = null, moving = null) => {
+      const { x, z } = at;
       const d = Math.hypot(x - p.position.x, z - p.position.z) / reach;
       if (d >= 1) return;
       const s = d * facing(x, z);
-      if (s < score) { score = s; best = { mode: m, parked: car }; }
+      if (s >= score) return;
+      if (!car && !moving && (m === 'car' || m === 'cyclist') && !this.clearAccess(p.position, x, at.y, z)) return;
+      score = s;
+      best = { mode: m, parked: car, moving };
     };
     for (const [m, reach] of [['car', 4.2], ['cyclist', 2.4], ['kayak', 7], ['helicopter', 7.5]]) {
       const e = this.entities[m];
       // airstairs or a ground truck left standing are taken back as the airport's (nearestGround below)
       if (m === 'car' && GROUND_KINDS.has(e.machine) && !this.airport?.groundHeld && this.airport?.nearestGround?.(e.position.x, e.position.z, 1, e.machine)) continue;
       if (m === 'helicopter' && e.position.y - this.helicopterFloor(e, e.position.y) > 0.8) continue;
-      consider(m, e.position.x, e.position.z, reach);
+      consider(m, e.position, reach);
     }
     // a kayak pulled up on the bank at a put-in (kayak-launches.js)
     const beach = this.kayakLaunches?.nearest(p.position.x, p.position.z, 3);
@@ -2370,10 +2562,12 @@ class ThirdPersonControllerManager {
     const adrift = this.truckRigs?.nearestBoat?.(p.position.x, p.position.z, 3.2);
     if (adrift) takeBoat(adrift.x, adrift.z, adrift.d, { runabout: adrift.b });
     // a bike on a rack or an e-bike at a dock by the Diag (bike-racks.js)
-    const rack = this.bikeRacks?.nearest(p.position.x, p.position.z, 1.8, facing);
+    const rideFacing = (x, z) => this.clearAccess(p.position, x, groundHeight(x, z), z) ? facing(x, z) : Infinity;
+    const rack = this.bikeRacks?.nearest(p.position.x, p.position.z, 1.8, rideFacing,
+      (x, z, yaw, kind, reach) => this.bikeClear(x, z, yaw, kind, reach));
     if (rack && rack.d / 1.8 * facing(rack.x, rack.z) < score) { score = rack.d / 1.8 * facing(rack.x, rack.z); best = { mode: 'car', rack }; }
     // a rental e-scooter standing on its kickstand (scooters.js), ridden off the same way
-    const scoot = this.scooters?.nearest(p.position.x, p.position.z, 1.8, facing);
+    const scoot = this.scooters?.nearest(p.position.x, p.position.z, 1.8, rideFacing);
     if (scoot && scoot.d / 1.8 * facing(scoot.x, scoot.z) < score) { score = scoot.d / 1.8 * facing(scoot.x, scoot.z); best = { mode: 'car', rack: scoot }; }
     // a helicopter parked at the airport (airport.js)
     const pad = this.airport?.nearest(p.position.x, p.position.z, 7.5, facing);
@@ -2381,8 +2575,9 @@ class ThirdPersonControllerManager {
     // and the police helicopter on its spot there, when it isn't up (police-heli.js)
     const cop = this.policeHeli?.nearest?.(p.position.x, p.position.z, 7.5);
     if (cop && cop.d / 7.5 * facing(cop.x, cop.z) < score) { score = cop.d / 7.5 * facing(cop.x, cop.z); best = { mode: 'helicopter', pad: { ...cop, police: true } }; }
-    const near = parked?.nearest(p.position.x, p.position.z, 4.2, (c) => facing(c.x, c.z), p.position.y);
-    if (near) consider('car', near.x, near.z, 4.2, near);
+    const near = parked?.nearest(p.position.x, p.position.z, 4.2, (c) =>
+      this.clearAccess(p.position, c.x, c.g + c.y, c.z, c.collider) ? facing(c.x, c.z) : Infinity, p.position.y);
+    if (near) consider('car', near, 4.2, near);
     // a dump truck or excavator at the road work, from beside its cab or tracks
     const mach = this.roadWork?.nearestMachine(p.position.x, p.position.z, 2.5);
     if (mach && mach.d / 2.5 * facing(mach.x, mach.z) < score) { score = mach.d / 2.5 * facing(mach.x, mach.z); best = { mode: 'car', machine: mach }; }
@@ -2399,8 +2594,9 @@ class ThirdPersonControllerManager {
     const cab = this.railways?.nearestCab?.(p.position.x, p.position.z, p.position.y, 3);
     if (cab && cab.d / 3 * facing(cab.x, cab.z) < score) { score = cab.d / 3 * facing(cab.x, cab.z); best = { mode: 'car', train: cab }; }
     // a car going by in traffic (traffic.js), within reach
-    const passing = traffic?.nearestCar(p.position.x, p.position.z, 5);
-    if (passing != null && passing / 5 < Math.min(1, score)) { score = passing / 5; best = { mode: 'car', moving: true }; }
+    const passing = traffic?.nearestCar(p.position.x, p.position.z, 5, (v, y) =>
+      this.clearAccess(p.position, v.x, y, v.z) ? facing(v.x, v.z) : Infinity);
+    if (passing) consider('car', passing, 5, null, passing);
     // a bench, a chair or a place on the bleachers (seats.js), sat on from beside it; nearer than anything else in reach
     const chair = !p.swimming && (p.grounded ?? true) ? this.seats?.nearest(p.position.x, p.position.z, 1.5, p.position.y, facing) : null;
     if (chair && chair.d / 1.5 * facing(chair.seat.x, chair.seat.z) * 0.8 < score) return { mode: 'person', sit: chair.seat };
@@ -2429,18 +2625,18 @@ class ThirdPersonControllerManager {
     // and the Gallup Park livery's docks (gallup-livery.js dockTop), and the river's other docks (boat-docks.js)
     // and the skate park's bowl, quarter pipes, funbox and blocks (skate-park.js), and the mountain bike trails' berms,
     // logs and tabletops (mtb-trails.js), and the boardwalks (bike-routes.js)
-    let foot = footbridgeTop(x, z);
+    let foot = Math.max(footbridgeTop(x, z), ARGO.top(x, z));
     if (foot > y + 1) foot = -Infinity;
     const pile = Math.max(this.roadWork?.pileTop(x, z) ?? -Infinity, this.airport?.stairTop?.(x, z) ?? -Infinity, foot,
       this.livery?.dockTop(x, z) ?? -Infinity, this.docks?.dockTop(x, z) ?? -Infinity, this.skatePark?.top(x, z) ?? -Infinity,
       this.mtbTrails?.top(x, z) ?? -Infinity, this.bikeRoutes?.top(x, z) ?? -Infinity,
-      // and a trailer unhitched (trailers.js)
-      this.truckRigs?.rampTop?.(x, z, y, wide) ?? -Infinity);
+      // and a trailer unhitched (trailers.js), and a plowed heap of snow in a parking lot's corner (snow-banks.js)
+      this.truckRigs?.rampTop?.(x, z, y, wide) ?? -Infinity, this.snowBanks?.top(x, z) ?? -Infinity);
     const play = this.playTop ? this.playTop(x, z) : -Infinity;
     return play > -Infinity ? Math.max(pile, groundHeight(x, z) + 0.19 + play) : pile;
   }
 
-  getGroundHeight(x, z, mode = 'person', y) {
+  getGroundHeight(x, z, mode = 'person', y, visual = false) {
     // Lamp: the ground's own height there (terrain.js), with what's laid on it, and up on a road work's dirt pile
     // (road-work.js pileTop), which is driven and walked over like a ramp
     // and on the airport's pavement, laid over the town's lawn (airport.js PAVE)
@@ -2480,17 +2676,28 @@ class ThirdPersonControllerManager {
     if (lawn && x > lawn.minX && x < lawn.maxX && z > lawn.minZ && z < lawn.maxZ) {
       return lawn.top;
     }
-    // on foot inside Michigan Stadium's wall: on its field, its rows (as one slope) and its parapet, as a car is
+    // The body and chase camera travel smoothly up the bowl. The shoes
+    // and contact shadows land on its individual concrete treads.
     if (mode === 'person') {
-      const st = carSurface(x, z);
+      const st = (visual ? stadiumTread(x, z) : null) ?? carSurface(x, z);
       if (st !== null) return stadiumGround() + st;
-      // up the bleachers' rows, a step at a time (bleachers.js top)
-      return Math.max(ground + (this.isPointOnSidewalk(x, z) ? TOWN_BOUNDS.sidewalkHeight : 0.0), this.railways?.trackTop(x, z) ?? -Infinity,
-        this.bleachers?.top(x, z, y ?? this.entities?.person?.position.y) ?? -Infinity);
+      // up the bleachers' rows, a step at a time (bleachers.js top), and a house's front steps, landings and porch
+      // (houses.js entryTop)
+      const feet = y ?? this.entities?.person?.position.y;
+      // A walkway, deck or shop already has its own top. The city block
+      // lift is measured from the terrain underneath those surfaces.
+      const baseY = visual ? Math.max(ground, deck + blockLift(x, z, this.paved))
+        : ground + (this.isPointOnSidewalk(x, z) ? TOWN_BOUNDS.sidewalkHeight : 0.0);
+      // Compare a shop floor or doorstep to the raised sidewalk. Adding
+      // the curb to the finished floor lifted the player 22 cm indoors.
+      return Math.max(baseY, this.walkIns?.top(x, z, feet) ?? -Infinity,
+        this.pavilionTop?.(x, z, deck) ?? -Infinity,
+        this.railways?.trackTop(x, z, feet) ?? -Infinity,
+        this.bleachers?.top(x, z, feet) ?? -Infinity, this.houseSteps?.(x, z, feet) ?? -Infinity);
     }
     if (mode === 'kayak') return waterLevel(x, z) ?? ground;
     // over a railroad track: up on its ballast and ties, not sunk into them (railways.js)
-    const track = this.railways ? this.railways.trackTop(x, z) : -Infinity;
+    const track = this.railways ? this.railways.trackTop(x, z, at) : -Infinity;
     // a car inside Michigan Stadium's wall is on its field, stands or parapet
     if (mode === 'car') {
       const s = carSurface(x, z);
@@ -2500,9 +2707,9 @@ class ThirdPersonControllerManager {
   }
 
   // Static colliders within `r` of (x, z), kept in their original order and indexed once into 48 m cells.
-  nearColliders(x, z, r) {
+  nearColliders(x, z, r, ordered = true) {
     const CELL = 48;
-    const key = (ix, iz) => (ix + 4096) * 8192 + (iz + 4096);
+    const key = colliderKey;
     if (!this._colliderCells) {
       this._colliderCells = new Map();
       this.colliders.forEach((c, i) => {
@@ -2517,11 +2724,10 @@ class ThirdPersonControllerManager {
         }
       });
       this._nearList = [];
-      this._nearStamp = 0;
     }
     const out = this._nearList;
     out.length = 0;
-    const stamp = ++this._nearStamp;
+    const stamp = ++colliderQuery;
     for (let ix = Math.floor((x - r) / CELL); ix <= Math.floor((x + r) / CELL); ix++) {
       for (let iz = Math.floor((z - r) / CELL); iz <= Math.floor((z + r) / CELL); iz++) {
         const list = this._colliderCells.get(key(ix, iz));
@@ -2533,7 +2739,7 @@ class ThirdPersonControllerManager {
         }
       }
     }
-    if (out.length > 1) out.sort((a, b) => a._order - b._order);
+    if (ordered && out.length > 1) out.sort((a, b) => a._order - b._order);
     return out;
   }
 
@@ -2765,6 +2971,8 @@ class ThirdPersonControllerManager {
       // a trailer's ramp's edge is a wall to a car beside it, not to one up on it with a wheel or two over the edge
       if (carEntity && c.rampSide && this.onTrailerRamp(pos.x, pos.z, pos.y, sinH, cosH)) continue;
       if (mode === 'person' && this._personStanding?.has(c)) continue;
+      // on a house's front steps, its outline where it reaches out past the walls over them (houses.js onEntryStair)
+      if (mode === 'person' && c.polygon && c.wall && this.onHouseStair?.(pos.x, pos.z, pos.y)) continue;
       // a parked car is a body of its own: the two trade momentum, and it's shoved along and spun (parked-cars.js)
       if (carEntity && c.parked && this.parkedCars) {
         // (its box first: most of those gathered are metres away)
@@ -2814,8 +3022,13 @@ class ThirdPersonControllerManager {
         }
         // a tree, pole or sign post the car hits hard enough goes over (knockdowns.js) instead of stopping it
         if (carEntity && c.knock && this.knockdowns) {
+          const shaft = hasShaft(c.knock);
+          if (c.knock.down && shaft && !c.knock.landed) {
+            followTrunk(carEntity, body, c.knock, contact);
+            continue;
+          }
           const vx = sinH * carEntity.speed + (carEntity.vx || 0), vz = cosH * carEntity.speed + (carEntity.vz || 0);
-          const felled = this.knockdowns.hit(c, -(vx * nx + vz * nz), carEntity.drive?.mass || 1500, vx, vz);
+          const felled = this.knockdowns.hit(c, -(vx * nx + vz * nz), carEntity.drive?.mass || 1500, vx, vz, pos);
           if (felled) {
             this.reportCollision(entity, c, 'building', pos.x - nx * 1.2, pos.y + 0.56, pos.z - nz * 1.2, nx, 0, nz, -(vx * nx + vz * nz));
             // (Lamp: on the player's driving record: main.js, traffic.js offence)
@@ -2825,8 +3038,19 @@ class ThirdPersonControllerManager {
             carEntity.speed *= felled.keep;
             carEntity.vx = (carEntity.vx || 0) * felled.keep;
             carEntity.vz = (carEntity.vz || 0) * felled.keep;
-            carEntity.pitchVel = (carEntity.pitchVel || 0) + 1.2;
-            carEntity.heaveVel = (carEntity.heaveVel || 0) + 0.6;
+            if (shaft) followTrunk(carEntity, body, c.knock, contact);
+            if (c.knock.kind === 'net') {
+              carEntity.pitchVel = (carEntity.pitchVel || 0) + (c.knock.onPost ? .34 : .12) * Math.sign(carEntity.speed);
+            } else if (c.cycleStand) {
+              const scale = c.knock.kind === 'cycleKiosk' ? .61 : .24;
+              carEntity.pitchVel = (carEntity.pitchVel || 0) + scale * Math.sign(carEntity.speed);
+              carEntity.heaveVel = (carEntity.heaveVel || 0) + scale * .47;
+            } else if (shaft && carEntity === this.entities.car && !carEntity.bike) {
+              this.feelHit(treeStrike(carEntity, c.knock, sinH, cosH, nx, nz, -(vx * nx + vz * nz), felled.keep));
+            } else {
+              carEntity.pitchVel = (carEntity.pitchVel || 0) + 1.2;
+              carEntity.heaveVel = (carEntity.heaveVel || 0) + 0.6;
+            }
             continue;
           }
         }
@@ -2849,7 +3073,8 @@ class ThirdPersonControllerManager {
 
         if (carEntity) {
           // (a pole, a trunk or a post: met where it stands)
-          const narrow = c.maxX - c.minX < 1.4 && c.maxZ - c.minZ < 1.4;
+          const tree = c.fixedTree || (hasShaft(c.knock) ? c.knock : null);
+          const narrow = tree || (c.maxX - c.minX < 1.4 && c.maxZ - c.minZ < 1.4);
           const post = narrow ? (this._post ??= { x: 0, z: 0 }) : null;
           if (post) { post.x = (c.minX + c.maxX) / 2; post.z = (c.minZ + c.maxZ) / 2; }
           const hit = carWallImpulse(carEntity, sinH, cosH, pos.x, pos.z, nx, nz, carEntity.drive?.mass || 1500, body.hx, body.hz, post);
@@ -2862,12 +3087,12 @@ class ThirdPersonControllerManager {
             if (Math.abs(vx * nz - vz * nx) > 9) this.wireSparks.scrape(hit.x, pos.y + 0.45, hit.z, vx, 0, vz, 2);
           }
           if (hit.closing > 0.5) {
-            this.carImpactKick(carEntity, sinH, cosH, nx, nz, hit.dv, hit.x, hit.z);
+            this.carImpactKick(carEntity, sinH, cosH, nx, nz, hit.dv, hit.x, hit.z, tree);
             // (a wall taken hard, not a post, a barrier or a fence: the big hit, smashWall; nor a pump island's curb, the
             // bleachers or a road work machine, which have no siding or brick to throw)
             if (hit.closing > WALL_SMASH && !narrow && !c.barrier && !c.knock && !c.thin && !c.rig && !c.stepOn && !c.stand && !(c.solid && c.obb)
               && !carEntity.bike) this.smashWall(carEntity, c, hit, nx, nz, pos);
-            if (hit.closing > 2.2) {
+            if (!tree && hit.closing > 2.2) {
               carEntity.lastCollisionSpark = { x: hit.x, y: 0.56, z: hit.z, nx, nz, speed: hit.closing };
             }
           }
@@ -2885,6 +3110,11 @@ class ThirdPersonControllerManager {
         }
       }
     }
+    if (carEntity && this.knockdowns?.flying?.length) {
+      for (const item of this.knockdowns.flying) {
+        if (item.fly.bounds) this.pushProp(item, near, pos, carEntity, body, contact);
+      }
+    }
     if (mode === 'person' || mode === 'cyclist' || carEntity) this.meetBoats(pos, radius, carEntity, entity, mode);
     if (mode === 'person' || mode === 'cyclist') this.meetOwnCar(pos, radius);
   }
@@ -2894,7 +3124,7 @@ class ThirdPersonControllerManager {
   // On gravel and dirt the tires lose some of everything; the hot hatch (`dirt`) only a part of what any of it takes.
   roadDrive(c, D) {
     if (c.allTerrain) return D; // (the trail buggy's tyres bite in snow as on dry dirt)
-    const road = roadCondition();
+    const road = roadCondition(c.position);
     const brick = road.wet > 0 && c.surface === SURFACE.brick ? 1 : 0;
     const loose = !c.bike && (c.surface === SURFACE.gravel || c.surface === SURFACE.dirt) ? 1 : 0;
     if (road.brake >= 1 && road.grip >= 1 && !brick && !loose) return D;
@@ -2905,6 +3135,11 @@ class ThirdPersonControllerManager {
     W.brake = D.brake * keep(road.brake * (brick ? 0.9 : 1) * (loose ? 0.85 : 1));
     W.grip = D.grip * keep(road.grip * (brick ? 0.94 : 1) * (loose ? 0.85 : 1));
     W.acceleration = D.acceleration * keep(road.pull * (loose ? 0.8 : 1));
+    // snow: the tires slow to take a slide back (`slick`, 0 to 1), and a car's tail steps out under power in a bend
+    // as the muscle car's does on a dry road (`loose`); a bike's wheels only slide a little wider
+    const slick = keep(1 - road.snow * (c.bike ? 0.4 : 1));
+    W.slick = 1 - slick;
+    W.loose = c.bike ? D.loose : Math.max(D.loose || 0, 0.7 * W.slick);
     return W;
   }
 
@@ -2937,8 +3172,9 @@ class ThirdPersonControllerManager {
   // controller has trigger motors (an Xbox pad in Edge or the Xbox's web view) the right trigger buzzes with a
   // wheelspin off the line and the left with the brakes' anti-lock under hard braking
   feelRoad(e, dt, throttle) {
-    const road = roadCondition();
+    const road = roadCondition(e.position);
     e.roadWet = road.wet;
+    e.roadSnow = road.snow;
     e.surface = e.airborne ? 0 : surfaceAt(e.position.x, e.position.z);
     if (e === this.entities.car) {
       // the car's own way, for feelShove next frame
@@ -2966,8 +3202,6 @@ class ThirdPersonControllerManager {
     if (launching || abs) triggerRumble(abs ? 0.35 + 0.3 * road.snow : 0, launching ? 0.3 + 0.3 * (1 - s) : 0, 0.12);
   }
 
-  // The car's suspension and body thrown by an impact of `dv` m/s along the normal (nx, nz)
-  // (`hx, hz`: where it was hit, for the turn a hard one gives it: startTumble)
   // Lamp: the player's car driven hard into a wall (resolveHorizontalCollision): pieces of the wall thrown back out
   // from where it was hit (wall-debris.js: pieces of what the wall is made of, a few
   // shards of glass), the crack and crunch of it (main.js onWallSmash), and, hard enough to throw the
@@ -2993,8 +3227,56 @@ class ThirdPersonControllerManager {
     log(`[crash] into a ${c.wall.look} wall at ${Math.round(hit.closing * 2.237)} mph`);
   }
 
-  carImpactKick(car, sin, cos, nx, nz, dv, hx, hz) {
-    if (car === this.entities.car) this.feelHit(dv);
+  // The player's car's cargo riding its moves (car-cargo.js stepCarried): a piece that comes off is thrown on, to land
+  // and lie where it comes down (createLooseCargo), and is gone from the car's look; once it's all gone, so is its cargo
+  carryCargo(c, dt) {
+    const pivot = c.chassisPivot || c.mesh, grp = pivot?.getObjectByName('CarCargo');
+    if (!grp) return;
+    stepCarried(grp, c, dt, (i, n, hex, matrix, vx, vy, vz) => {
+      this.looseCargo?.tossOne(n, hex, matrix, vx, vy, vz, 0.4);
+      const look = this.carLook;
+      if (!look?.cargo) return;
+      look.cargoLost = (look.cargoLost || 0) | (1 << i);
+      log(`[cargo] a ${n} comes off at ${Math.round(Math.abs(c.speed) * 2.237)} mph`);
+      if (!carriedLeft(grp)) { delete look.cargo; delete look.cargoHex; delete look.cargoLost; grp.removeFromParent(); }
+    });
+  }
+
+  // Resolve the wheel loads at the drive step (up to 1/120 s). Keep
+  // the last four lifts for the pose, independent of the display rate.
+  driveOverLogs(car) {
+    const a = car.axles;
+    const lifts = a.logLift ??= new Float64Array(4);
+    if (car.airborne || car.tumble || !sampleTyres(a, car.position, car.heading, groundHeight, this.paved, car.groundPitch || 0, car.groundRoll || 0)) {
+      lifts.fill(0);
+      car.logMask = car.plateLift = car.platePitch = 0;
+      return;
+    }
+    lifts.set(a.ground);
+    const struck = rideLogs(car, a, car.logs);
+    for (let i = 0; i < 4; i++) lifts[i] = a.ground[i] - lifts[i];
+    if (struck && Math.abs(car.speed) > .35) this.rollOverWood(car, struck);
+  }
+
+  // One compression per contact. Only the axle and side that met
+  // the wood kick back into the springs. Straddling it stays quiet.
+  rollOverWood(car, mask) {
+    const strength = Math.min(1, Math.abs(car.speed) / 9);
+    const front = +(!!(mask & 3)), back = +(!!(mask & 12));
+    const side = +(!!(mask & 5)) - +(!!(mask & 10));
+    car.pitchVel += (front - back) * .53 * strength;
+    car.rollVel += side * .56 * strength;
+    car.heaveVel -= .64 * strength;
+    car.speed *= 1 - .035 * strength;
+    rumble(0, strength * .6, strength * .39, .12);
+    this.onHump?.(car.position.x, car.position.z, strength);
+  }
+
+  // The hit point and change in normal speed determine a rollover.
+  // Only feedback and suspension use the extra kick from a trunk.
+  carImpactKick(car, sin, cos, nx, nz, dv, hx, hz, tree = null) {
+    const trunk = tree && car === this.entities.car && !car.bike;
+    if (car === this.entities.car) this.feelHit(trunk ? treeStrike(car, tree, sin, cos, nx, nz, dv) : dv);
     // a tree on its roof goes on as the car was going before the hit, up off it (holidays.js)
     if (car === this.entities.car && this.carLook?.deco === 1 && dv > TREE_OFF_DV && this.flyingTrees) {
       const pivot = car.chassisPivot || car.mesh;
@@ -3021,7 +3303,13 @@ class ThirdPersonControllerManager {
         log('[crash] the bike flies off its rack');
       }
     }
+    // what's on its bed thrown up by the hit, a boat on its roof torn off by a hard one (car-cargo.js stepCarried)
+    if (car === this.entities.car && this.carLook?.cargo) {
+      const ld = (car.chassisPivot || car.mesh)?.getObjectByName('CarCargo')?.userData.load;
+      if (ld) ld.jolt = Math.max(ld.jolt, dv);
+    }
     if (car === this.entities.car && !car.bike && !car.trailer && !car.rig && !car.machine && !car.tumble && dv > TUMBLE_DV * (car.tumbleK || 1)) this.startTumble(car, nx, nz, dv, hx, hz); // (no box for a semi, a rig with its trailer or a machine: car-tumble.js)
+    if (trunk) return;
     const kick = Math.min(12, dv);
     car.pitchVel = (car.pitchVel || 0) + (sin * nx + cos * nz) * kick * 0.18;
     car.rollVel = (car.rollVel || 0) - (cos * nx - sin * nz) * kick * 0.24;
@@ -3088,6 +3376,7 @@ class ThirdPersonControllerManager {
     if (closing <= 0) return;
     // hit hard, it rides the hit out as a rigid body too (parked-cars.js tumble): its tail up, onto two wheels or over
     const dvP = hit.impulse / p.mass;
+    this.parkedCars.shake?.(p, dvP, hit.x, hit.z, car.kind || this.carLook?.kind, car.chassisPivot?.matrixWorld);
     // a tree on its roof stays where it was as the car's shoved out from under it, and drops off (holidays.js)
     if (p.deco === 1 && dvP > TREE_OFF_DV && this.flyingTrees) {
       const mat = this.parkedCars.dropDeco?.(p);
@@ -3141,6 +3430,58 @@ class ThirdPersonControllerManager {
     }
   }
 
+  // A moving fixture can travel beyond its original collision cell.
+  settleProp(f, near = this.nearColliders(f.x, f.z, 3)) {
+    const b = f.bounds, o = b.obb;
+    const body = { car: true, hx: o.hx, hz: o.hz, cos: o.cs, sin: o.sn,
+      extX: (b.maxX - b.minX) * .5, extZ: (b.maxZ - b.minZ) * .5,
+      bottom: b.minY - f.y, top: b.maxY - f.y };
+    this.confineLoose(f, body, near);
+  }
+
+  // A flying bike can clear another stand but not go through a wall.
+  confineLoose(f, body = null, near = this.nearColliders(f.x, f.z, 3)) {
+    const contact = this._looseContact ??= {};
+    const bicycle = !body;
+    if (bicycle) body = { car: false, radius: .46, extX: .46, extZ: .46, bottom: -.36, top: .43 };
+    for (const c of near) {
+      if (bicycle && c.cycleStand) continue;
+      if (c.knock?.down || c.stepOn || !buildingContact(c, f.x, f.y, f.z, body, contact)) continue;
+      const { nx, nz, depth } = contact;
+      f.x += nx * depth; f.z += nz * depth;
+      const into = f.vx * nx + f.vz * nz;
+      if (into < 0) {
+        f.vx -= 1.13 * nx * into; f.vz -= 1.13 * nz * into;
+        f.w *= .65;
+      }
+    }
+  }
+
+  // A loose fixture can still be caught by the bumper before it
+  // lands. Support it through the car substeps. If it is trapped
+  // against another object or a wall, give the remaining push to the car.
+  pushProp(item, near, pos, car, body, contact) {
+    const f = item.fly, b = f.bounds;
+    if (!buildingContact(b, pos.x, pos.y, pos.z, body, contact)) return;
+    const { nx, nz, depth } = contact;
+    const vx = body.sin * car.speed + (car.vx || 0), vz = body.cos * car.speed + (car.vz || 0);
+    const into = (vx - f.vx) * nx + (vz - f.vz) * nz;
+    if (into < 0) {
+      const kick = into * 1.06;
+      f.vx += nx * kick; f.vz += nz * kick;
+      car.speed -= .08 * kick * (body.sin * nx + body.cos * nz);
+    }
+    f.x -= nx * depth; f.z -= nz * depth;
+    this.settleProp(f, near);
+    this.knockdowns.poseFlying(item);
+    if (!buildingContact(b, pos.x, pos.y, pos.z, body, contact) || contact.depth < .0001) return;
+    pos.x += contact.nx * contact.depth;
+    pos.z += contact.nz * contact.depth;
+    const hit = carWallImpulse(car, body.sin, body.cos, pos.x, pos.z, contact.nx, contact.nz,
+      car.drive?.mass || 1500, body.hx, body.hz);
+    this.feelHit(hit.dv);
+  }
+
   // A shoved parked car kept out of the buildings, walls and posts around it, losing the speed it had into them
   settleParked(p) {
     const o = p.collider.obb;
@@ -3166,6 +3507,7 @@ class ThirdPersonControllerManager {
       o.cx += nx * depth; o.cz += nz * depth;
       const vn = p.vx * nx + p.vz * nz;
       if (vn < 0) {
+        this.parkedCars?.shake?.(p, -vn * 1.15, o.cx - nx * p.halfW, o.cz - nz * p.halfW);
         p.vx -= nx * vn * 1.15; p.vz -= nz * vn * 1.15;
         p.w *= 0.6;
       }
@@ -3198,7 +3540,23 @@ class ThirdPersonControllerManager {
       const dx = focus ? p.position.x - focus.x : 0;
       const dz = focus ? p.position.z - focus.z : 0;
       const c = this.entities.car;
-      if (this.activeMode === 'car' && c?.riderPose && (!p.riding || p.riding === 'car')) {
+      const driving = this.activeMode === 'car' && (!p.riding || p.riding === 'car');
+      c?.cockpit?.update(c, dt, driving, this.keys.up > 0, this.keys.forward || -this.keys.backward || 0);
+      if (this.doorMove) this.doorMove = advanceTransfer(this, this.doorMove, dt);
+      if (this.doorMove || (driving && (c?.cab || c?.cockpit))) {
+        p._charHidden = false;
+        const driver = this.doorMove ? null : c.cockpit?.driver();
+        if (this.doorMove) {
+          poseTransfer(this.doorMove, c, p);
+          p.mesh.visible = this.doorMove.out && this.doorMove.t > .52;
+        } else if (driver) p.rig.perch(c.cockpit.seat, driver);
+        else p.rig.perch(c.cab.seat, c.cab.pose(c.cab.motion.getY(0)));
+        p.crowd.begin(this.doorMove?.pose ?? driver);
+        p.crowd.add(p.rig, 0);
+        p.crowd.end();
+        placeEarbuds(p.earbuds, p.rig, this.earbuds);
+        if (p.cap) { p.cap.removeFromParent(); p.cap = null; }
+      } else if (this.activeMode === 'car' && c?.riderPose && (!p.riding || p.riding === 'car')) {
         // on a motorbike or a scooter: sat on it (or standing on its deck), helmet on
         p._charHidden = false;
         const pedalled = PEDALLED[this.carLook?.kind];
@@ -3206,38 +3564,74 @@ class ThirdPersonControllerManager {
           // a bicycle or an e-bike taken from the bike lane: sat on its saddle, hands on its bars, feet going round
           // with its pedals as it's ridden (about 0.9 turns a second at 5 m/s through a middle gear), still when it
           // coasts or stops
-          const push = this.keys.forward && c.speed > -0.2;
-          if (push) c.pedalPhase = (c.pedalPhase || 0) + dt * Math.max(2.2, Math.min(9, Math.abs(c.speed) * 1.15));
-          p.rig.ride(c.chassisPivot, c.pedalPhase || 0, pedalled);
-        } else p.rig.perch(c.chassisPivot, c.riderPose);
-        p.crowd.begin();
+          const rack = this.cycleMove && mountPose(this, this.cycleMove, dt, pedalled);
+          if (!rack) this.cycleMove = null;
+          const mount = rack || liftPose(c, p.rig);
+          const push = this.keys.forward && c.speed > -0.2 && (!mount || this.cycleMove?.t > .91);
+          if (c.bmx && (c.bmx.load || c.airborne)) {
+            // Bring the nearer crank level under the rider's feet.
+            const level = Math.PI * (.5 + Math.round(c.pedalPhase / Math.PI - .5));
+            c.pedalPhase += (level - c.pedalPhase) * (1 - Math.exp(-dt * 16));
+          } else if (push) c.pedalPhase = (c.pedalPhase || 0) + dt * Math.max(2.2, Math.min(9, Math.abs(c.speed) * 1.15));
+          if (c.cranks) {
+            c.cranks.crankPivot.rotation.x = c.pedalPhase;
+            for (const pedal of c.cranks.pedals) pedal.rotation.x = -c.pedalPhase;
+          }
+          p.rig.ride(c.bmx?.frame || c.chassisPivot, c.pedalPhase || 0, c.bmx?.stance || pedalled, mount);
+        } else {
+          if (!c.quiet) {
+            // Look through the bend and tuck into the airflow. Keep the hands, seat and boots anchored.
+            const pose = c.riderPose, rest = motoRiderPose(this.carLook.kind);
+            const bank = c.chassisPivot.rotation.z, lift = c.wheelie || 0;
+            const tuck = Math.min(1, Math.max(0, (c.speed - 8) / 32) + (c.nos?.on || 0) * 0.5);
+            pose.shoulder[1] = rest.shoulder[1] - 0.09 * tuck;
+            pose.shoulder[2] = rest.shoulder[2] + 0.065 * tuck + lift * 0.12;
+            pose.lean = bank * 0.14;
+            pose.head[0] = -bank * 0.26;
+            pose.head[1] = Math.atan2(pose.shoulder[2] - pose.hip[2], pose.shoulder[1] - pose.hip[1]) * 0.25 - 0.08 + lift * 0.86;
+          }
+          p.rig.perch(c.chassisPivot, c.riderPose, liftPose(c, p.rig));
+        }
+        p.crowd.begin(null, c.quiet && !c.bmx ? null : p.rig.headPosition);
         p.crowd.add(p.rig, 0);
         p.crowd.end();
         const h = c.riderMesh;
         h.visible = true;
-        h.position.copy(p.rig.headPosition);
+        h.position.copy(this.cycleMove?.pose.helmet || p.rig.headPosition);
         h.quaternion.copy(p.rig.headQuaternion);
         h.scale.setScalar(p.rig.s);
         h.updateMatrixWorld(true);
         placeEarbuds(p.earbuds, p.rig, this.earbuds && !h.isMesh); // not under a helmet
         if (p.cap) { p.cap.removeFromParent(); p.cap = null; }
-      } else if (!p.riding && !p.onBus && (this.activeMode === 'person' || dx * dx + dz * dz <= maxDistSq)) {
+      } else if (!p.riding && !p.onBus && (this.activeMode === 'person' || this.activeMode === 'dog' || dx * dx + dz * dz <= maxDistSq)) {
         p._charHidden = false;
         if (p.mesh) p.mesh.visible = true;
         const groundY = this.personFloor(p.position.x, p.position.z);
         const air = p.position.y - groundY;
         const jumpAir = p.jumping ? Math.max(0.006, air) : p.jumpPrep > 0 ? -(1 - p.jumpPrep / 0.085) : air > 0.3 ? air : 0;
-        if (p.golf || p.fishing) p.rig.perch(this._sitRoot(p), (p.golf || p.fishing).pose);
+        if (p.golf || p.fishing || p.hookGame) p.rig.perch(this._sitRoot(p), (p.golf || p.fishing || p.hookGame).pose);
         else if (p.sitting) p.rig.perch(this._sitRoot(p), this._sitPose(p.sitting));
+        else if (p.sled) p.rig.perch(p.sled.root, p.sled.pose);
         else if (p.swing) p.rig.perch(p.swing.root, p.swing.pose);
         else if (p.chute) p.rig.skydive(dt, p.position.x, p.position.y + 0.5 + 0.45 * p.chute.open, p.position.z, p.heading, p.chute.flat || 0, p.chute.bank || 0, p.chute.track || 0, p.chute.open);
         else if (p.fallen?.getUp >= 0) p.rig.update(dt, p.position.x, p.position.z, p.heading, personGround, this, 0, true, DIVE_GET_UP + p.fallen.getUp);
         else if (p.swimming) p.rig.swim(dt, p.position.x, (waterLevel(p.position.x, p.position.z) ?? p.position.y + 1) + Math.min(0, p.position.y + 1 - (waterLevel(p.position.x, p.position.z) ?? p.position.y + 1)), p.position.z, p.heading, Math.min(1, Math.abs(p.speed) / 1.8));
         else if (!p.fallen) p.rig.update(dt, p.position.x, p.position.z, p.heading, personGround, this, jumpAir);
+        const helmet = c?.riderMesh;
+        if (helmet?.isMesh) {
+          helmet.visible = p.fallen?.helmet === helmet;
+          if (helmet.visible) {
+            p.rig.headTransform(helmet.position, helmet.quaternion);
+            // Borrowed helmets are added after the scene's dynamic
+            // root list is built. Keep uploading the pose mid-fall.
+            helmet.updateMatrixWorld(true);
+          }
+        }
         p.crowd.begin();
         p.crowd.add(p.rig, 0);
+        if (this.activeMode === 'dog') this.dog.control.submit(p.crowd);
         p.crowd.end();
-        placeEarbuds(p.earbuds, p.rig, this.earbuds && this.activeMode === 'person');
+        placeEarbuds(p.earbuds, p.rig, this.earbuds && !helmet?.visible && this.activeMode === 'person');
         if (p.cap) { p.cap.removeFromParent(); p.cap = null; }
         if (!this._capsGone) { this._capsGone = true; for (const c of this.scene.children.filter((o) => o.name.startsWith('PlayerCap'))) c.removeFromParent(); }
       } else if (!p._charHidden) {
@@ -3270,12 +3664,12 @@ class ThirdPersonControllerManager {
           b._posedPedal !== b.pedalPhase;
         b._riderHidden = false;
         if (moved) {
-          b.riderRig.ride(b.leanPivot, b.pedalPhase, b.bikeFrame);
+          b.riderRig.ride(b.leanPivot, b.pedalPhase, b.bikeFrame, liftPose(b, b.riderRig));
           b.riderCrowd.begin();
           b.riderCrowd.add(b.riderRig, 0);
           b.riderCrowd.end();
           b.helmet.quaternion.copy(b.riderRig.headQuaternion);
-          b.helmet.position.set(0, 0.175, -0.012).applyQuaternion(b.helmet.quaternion).add(b.riderRig.headPosition);
+          b.helmet.position.copy(b.riderRig.headPosition);
           placeEarbuds(b.earbuds, b.riderRig, this.earbuds && this.activeMode === 'cyclist');
           b._posedX = b.position.x;
           b._posedY = b.position.y;
@@ -3295,9 +3689,8 @@ class ThirdPersonControllerManager {
         }
         b.helmet.visible = true;
         p.rig.headTransform(b.helmet.position, b.helmet.quaternion);
-        b.helmet.position.add(_helmetUp.set(0, 0.175, -0.012).applyQuaternion(b.helmet.quaternion));
       } else if (b._thrown) {
-        // up again: the helmet's off (as when they step off it), the bike standing where it stopped
+        // Up again: take the helmet off as on a regular dismount.
         b._thrown = false;
         if (b.helmet) b.helmet.visible = false;
       } else if (!b._riderHidden) {
@@ -3318,11 +3711,17 @@ class ThirdPersonControllerManager {
       const dz = focus ? k.position.z - focus.z : 0;
       // the paddler is in it only while the player paddles it, or has left it with someone still in it
       const manned = this.activeMode === 'kayak' || !k.leftEmpty;
+      k.touring.occupied(manned && k.boat === 'kayak');
       if (manned && (this.activeMode === 'kayak' || dx * dx + dz * dz <= maxDistSq)) {
         k._paddlerHidden = false;
         // (in a canoe or a rowboat, on its seat; the rower turned to face the stern: player-boats.js)
-        k.paddlerRig.paddle(k.open?.root ?? k.tiltPivot, k.seat, k.hands, k.twist, k.boat === 'motorboat' || !!k.open?.chair);
-        k.paddlerCrowd.begin();
+        k.paddlerRig.paddle(k.open?.root ?? k.tiltPivot, k.seat, k.hands, k.twist, k.boat === 'motorboat' || !!k.open?.chair, k.boat === 'kayak', k.boat === 'tube');
+        // As for the helmet camera, keep the full figure in reflections
+        // and hide the head from the player's eye. Anchor the test to
+        // the steady view, not the head bobbing over each chute.
+        const eye = k.boat === 'kayak' ? (k._eye ??= new THREE.Vector3()).addVectors(k.position, k.cameraTargetOffset) : null;
+        k.paddlerCrowd.begin(null, eye);
+        if (k.boat === 'kayak') k.touring.fit(k.paddlerRig.pose, PERSON_BONES.CHEST);
         k.paddlerCrowd.add(k.paddlerRig, 0);
         k.paddlerCrowd.end();
         placeEarbuds(k.earbuds, k.paddlerRig, this.earbuds && this.activeMode === 'kayak');
@@ -3353,10 +3752,20 @@ class ThirdPersonControllerManager {
     const boat = this.entities.kayak;
     if (boat?.wake && !(this.activeMode === 'kayak' && boat.boat === 'motorboat')) boat.wake.update(dt);
 
-    if (this.activeMode === 'person') {
+    const stamina = this.entities.person.stamina;
+    if (this.activeMode !== 'person' && stamina) {
+      if (stamina.left < 1 || stamina.running) catchBreath(stamina, dt);
+      stamina.empty = false;
+    }
+    if (this.dog?.riding) {
+      catchBreath(this.dog.stamina, dt);
+      this.dog.stamina.empty = false;
+    }
+    if (this.activeMode === 'dog') this.dog.update(dt);
+    else if (this.activeMode === 'person') {
       this.updatePerson(dt, elapsed);
       const p = this.entities.person;
-      if (!p.riding && !p.sitting && !p.swing && !p.golf && !p.fishing && !p.onBus) this.trainStrike(p, 0.4);
+      if (!p.riding && !p.sitting && !p.swing && !p.sled && !p.golf && !p.fishing && !p.hookGame && !p.onBus) this.trainStrike(p, 0.4);
     } else if (this.entities.person.riding) {
       // In something: carried along with it, out of sight
       const p = this.entities.person;
@@ -3402,23 +3811,13 @@ class ThirdPersonControllerManager {
     this.coastEmpty(dt);
     this.driftBoats(dt, elapsed);
 
-    // what the player isn't in, far from every player's view, isn't drawn (the map's marker still says where it is);
-    // in split screen the other player may be near it
+    // what the player isn't in, far from their view, isn't drawn (the map's marker still says where it is)
     const focus = focusPos || this.getActiveEntity().position;
-    const view = (this._view ??= { x: 0, z: 0, at: 0 });
-    view.x = focus.x; view.z = focus.z; view.at = elapsed;
-    VIEWS.add(this);
     for (const key in FAR_HIDDEN) {
       const e = this.entities[key];
       if (!e?.mesh) continue;
-      let far = key !== this.activeMode;
-      for (const m of VIEWS) {
-        if (!far) break;
-        const v = m._view;
-        if (!v || Math.abs(v.at - elapsed) > 1) continue;
-        const r = FAR_HIDDEN[key], dx = e.position.x - v.x, dz = e.position.z - v.z;
-        if (dx * dx + dz * dz < r * r) far = false;
-      }
+      const r = FAR_HIDDEN[key], dx = e.position.x - focus.x, dz = e.position.z - focus.z;
+      const far = key !== this.activeMode && dx * dx + dz * dz >= r * r;
       if (far && e.mesh.visible) { e.mesh.visible = false; e._farHidden = true; }
       else if (!far && e._farHidden) { e.mesh.visible = true; e._farHidden = false; }
     }
@@ -3426,11 +3825,25 @@ class ThirdPersonControllerManager {
     for (const key of Object.keys(this.entities)) {
       const e = this.entities[key];
       e.mesh.position.copy(e.position);
+      // On a train the ground survey may be several metres below
+      // the bridge. Aim the light pair with the lead unit's pitch.
+      if (e.bikeShadow) {
+        const raised = Math.min(1, (e.wheelie || 0) / .35);
+        e.bikeShadow.visible = !e.airborne;
+        e.bikeShadow.scale.z = 1 - .56 * raised;
+        e.bikeShadow.position.z = -.39 * e.drive.wheelbase * raised;
+      }
+      if (e.train) {
+        const engine = e.train.cars[0];
+        e.mesh.rotation.set(engine.mesh.rotation.x * (engine.reverse ? -1 : 1), e.heading, 0, 'YXZ');
+        continue;
+      }
       // Lamp: a car or bike tilts with the slope under its wheels (terrain.js); yaw first, then pitch and roll
       if (e.type === 'car' || e.type === 'cyclist') {
         // standing just where it stood last frame (the car and bike left parked, mostly): the same tilt as then
         const t = e._tilt ??= { x: NaN, y: NaN, z: NaN, h: NaN, pitch: 0, roll: 0 };
-        if (!e.airborne && t.x === e.position.x && t.y === e.position.y && t.z === e.position.z && t.h === e.heading) {
+        if (!e.airborne && !e.tumble && !e.logs?.length && t.x === e.position.x && t.y === e.position.y && t.z === e.position.z && t.h === e.heading) {
+          if (e.type === 'cyclist' || e.axles || e.bike) e.mesh.position.y += t.rise;
           e.mesh.rotation.set(-t.pitch, e.heading, e.type === 'car' ? -t.roll : 0, 'YXZ');
           continue;
         }
@@ -3446,6 +3859,7 @@ class ThirdPersonControllerManager {
         if (e.type === 'car') {
           // in the air it holds the attitude it left with, the nose following its path; on the stadium's stands the
           // slope is the stands' own (carSurface), not the dug ground's under them
+          let ordinaryRoad = false;
           if (e.airborne || e.tumble) {
             if (!e.tumble) e.airRoll *= Math.exp(-dt * 1.5);
             pitch = e.airPitch; roll = e.airRoll;
@@ -3455,11 +3869,59 @@ class ThirdPersonControllerManager {
             || this.rampTop(e.position.x - Math.sin(e.heading) * 2.1, e.position.z - Math.cos(e.heading) * 2.1) > -Infinity
             || this.onTrailerRamp(e.position.x, e.position.z, e.position.y, Math.sin(e.heading), Math.cos(e.heading))) {
             const s = Math.sin(e.heading), co = Math.cos(e.heading), g = (dx, dz) => this.getGroundHeight(e.position.x + dx, e.position.z + dz, 'car');
-            pitch = Math.atan2(g(s * 2.1, co * 2.1) - g(-s * 2.1, -co * 2.1), 4.2);
-            roll = Math.atan2(g(-co * 0.9, s * 0.9) - g(co * 0.9, -s * 0.9), 1.8);
-          }
+            // Both BMX tyres can be on the deck while the ends of a car would
+            // still hang over the banks. Tip along the actual line of contact.
+            const half = e.bmx ? e.drive.wheelbase * .5 : 2.1;
+            const front = g(s * half, co * half), rear = g(-s * half, -co * half);
+            pitch = Math.atan2(front - rear, half * 2);
+            roll = e.bmx ? 0 : Math.atan2(g(-co * 0.9, s * 0.9) - g(co * 0.9, -s * 0.9), 1.8);
+            if (e.bmx) t.rise = THREE.MathUtils.clamp((front + rear) * .5 - e.position.y
+              + e.wheelRadius * (1 / Math.cos(pitch) - 1), -.13, .18);
+          } else ordinaryRoad = true;
           e.groundPitch = e.airborne || e.tumble ? e.groundPitch : pitch;
           e.groundRoll = e.airborne || e.tumble ? e.groundRoll : roll;
+          // Pose just the visible body, its wheels and their shadow.
+          // Leave jump, towing and crash physics on the road plane.
+          const axles = e.axles;
+          if (axles) {
+            t.rise = 0;
+            const pavingOnly = !!e.tumble?.paving;
+            if ((ordinaryRoad || pavingOnly) && !e.trailer && sampleTyres(axles, e.position, e.heading, groundHeight, this.paved, pitch, roll, pavingOnly)) {
+              if (ordinaryRoad && axles.logLift) {
+                for (let i = 0; i < 4; i++) axles.ground[i] += axles.logLift[i];
+              }
+              fitAxles(axles, pavingOnly ? 0 : e.position.y);
+              pitch = pavingOnly ? pitch + axles.pitch : axles.pitch;
+              roll = pavingOnly ? roll + axles.roll : axles.roll;
+              t.rise = axles.rise;
+              e.mesh.position.y += t.rise;
+            } else axles.a = axles.b = 0;
+            settleWheels(axles, e.wheels);
+          } else if (e.bike) {
+            // A borrowed two-wheeler is driven in car mode. Give
+            // it the same visible paving as the bike in the lock.
+            if (e.bmx && !ordinaryRoad && !e.airborne && !e.tumble) e.mesh.position.y += t.rise;
+            else t.rise = 0;
+            const spec = MOTO_SPECS[this.carLook?.kind];
+            if (ordinaryRoad && spec) {
+              t.pitch = pitch;
+              if (spec.side) {
+                // A hoverboard has a single axle, running across the deck.
+                t.pitch = roll;
+                fitBicycle(t, e.position, e.heading - Math.PI / 2, spec.side, spec.rr, groundHeight, this.paved);
+                roll = t.pitch;
+              } else {
+                fitBicycle(t, e.position, e.heading, spec.axle, spec.rr, groundHeight, this.paved, this.bikeRacks?.dockLift);
+                pitch = t.pitch;
+              }
+              e.mesh.position.y += t.rise;
+            }
+          }
+        } else if (!e.airborne) {
+          t.pitch = pitch;
+          fitBicycle(t, e.position, e.heading, HALF_BASE, CYCLE_RADIUS, groundHeight, this.paved, this.bikeRacks?.dockLift);
+          pitch = t.pitch;
+          e.mesh.position.y += t.rise;
         }
         e.mesh.rotation.set(-pitch, e.heading, e.type === 'car' ? -roll : 0, 'YXZ');
         // (a tug's carts behind it, where it's drawn now)
@@ -3468,7 +3930,7 @@ class ThirdPersonControllerManager {
         // the wheels, so it's hidden till it's back down; the sun's shadow is the car's still)
         if (e.contactShadow) {
           const tipped = e.tumble && (Math.abs(pitch) > 0.45 || Math.abs(roll) > 0.45 || e.tumble.now > 0.3);
-          e.contactShadow.visible = !tipped;
+          e.contactShadow.visible = !tipped && !e.airborne;
         }
         // tumbling in a crash, turned about its centre of mass, not the ground under its wheels
         if (e.tumble) {
@@ -3477,10 +3939,18 @@ class ThirdPersonControllerManager {
           t.x = NaN;
           continue;
         }
-        t.x = e.position.x; t.y = e.position.y; t.z = e.position.z; t.h = e.heading; t.pitch = pitch; t.roll = roll;
+        t.x = e.airborne ? NaN : e.position.x; t.y = e.position.y; t.z = e.position.z; t.h = e.heading; t.pitch = pitch; t.roll = roll;
       } else {
         e.mesh.rotation.y = e.heading;
       }
+    }
+
+    if (left.fall) updateBikeFall(left, this.activeMode === 'car', dt);
+    const cycle = this.entities.cyclist;
+    if (cycle.fall) {
+      updateBikeFall(cycle, this.activeMode === 'cyclist', dt);
+      // Held upright on a cross-slope while pedalling, flat against it once down.
+      if (cycle.fall) cycle.mesh.rotation.z = -cycle._tilt.roll * cycle.fall.amount;
     }
 
     // Modulate clustered vehicle & bike lights by time of day (off during Midday & Golden Hour; fade in at Dusk & Night)
@@ -3491,8 +3961,8 @@ class ThirdPersonControllerManager {
       // (a bike, a scooter or a board taken: one lamp, the pair's second dark; a hoverboard none)
       const lamps = !car.bike ? 2 : this.carLook?.kind === 'hoverboard' ? 0 : 1;
       car.headLights.forEach((spot, i) => {
-        // Accelerating does not change the headlamp output or range.
-        spot.intensity = i < lamps ? HEADLIGHTS.intensity * beamScale : 0;
+        const strength = car.train ? HEADLIGHTS.busIntensity * 1.64 : HEADLIGHTS.intensity;
+        spot.intensity = i < lamps ? strength * beamScale : 0;
       });
     }
     const bike = this.entities.cyclist;
@@ -3502,6 +3972,7 @@ class ThirdPersonControllerManager {
     }
 
     this.poseCharacters(dt, focusPos);
+    this.dog?.afterPose(dt);
   }
 
   // Knocked off the bike or down by a car: the player's body goes limp, flung by (vx, vy, vz), and gets up where it
@@ -3514,7 +3985,10 @@ class ThirdPersonControllerManager {
       p.fallen.kick = p.rig.rag.time;
       return;
     }
-    if (!p.rig.placed) p.rig.reset(p.position.x, p.position.z, p.heading, personGround, this);
+    if (!p.rig.placed && !p.rig.perched) p.rig.reset(p.position.x, p.position.z, p.heading, personGround, this);
+    // Swept contacts start at the impact, not the last place this rider
+    // walked before mounting up (which can be across town).
+    p.prevX = p.position.x; p.prevZ = p.position.z;
     p.rig.startRagdoll(vx, vy, vz, spin, tip);
     // how it was flung, for the jump camera to cut to the side of a big one
     p.fallen = { getUp: -1, launch: { vx, vy, vz, looked: false } };
@@ -3533,7 +4007,12 @@ class ThirdPersonControllerManager {
     b._thrown = true; // (its helmet goes with the rider till they're up: poseCharacters)
     p.position.set(b.position.x + sn * 0.2, b.position.y, b.position.z + cs * 0.2);
     p.heading = b.heading;
-    p.rig.reset(p.position.x, p.position.z, p.heading, personGround, this);
+    // The cycle has its own rider. Start the walking rig on the same
+    // saddle with feet still on the pedals, before removing the lean.
+    p.rig.ride(b.leanPivot, b.pedalPhase, b.bikeFrame);
+    if (b.dogRider) this.dog.companion.thrown();
+    dropBike(this, b, speed, hx, hz);
+    b.leanAngle = b.leanPivot.rotation.z = 0;
     this.setMode('person');
     b.speed = 0;
     const v = speed * 0.85;
@@ -3552,12 +4031,19 @@ class ThirdPersonControllerManager {
     c.leftEmpty = true;
     p.position.set(c.position.x + sn * 0.3, c.position.y + 0.4, c.position.z + cs * 0.3);
     p.heading = c.heading;
-    p.rig.reset(p.position.x, p.position.z, p.heading, personGround, this);
+    // This is already the riding rig. Preserve the pose from the last
+    // frame, even if it was part way through a trick.
+    if (!p.rig.perched || Math.hypot(p.rig.x - c.position.x, p.rig.z - c.position.z) > 3) {
+      p.rig.reset(p.position.x, p.position.z, p.heading, personGround, this);
+    }
+    if (c.dogRider) this.dog.companion.thrown();
+    if (!bailing) dropBike(this, c, speed, hx, hz);
     this.stopCar(c);
     if (this.activeMode !== 'person') this.setMode('person');
     const v = speed * 0.9;
     if (hx || hz) this.knockDown(sn * v * 0.4 + hx, 2.4 + speed * 0.15, cs * v * 0.4 + hz, (hash01(speed) - 0.5) * 4, 0.9);
     else this.knockDown(sn * v, 2.6 + speed * 0.14, cs * v, (hash01(speed) - 0.5) * 2, 2 + speed * 0.2);
+    p.fallen.helmet = c.riderMesh;
     log(`[moto] thrown off at ${Math.round(speed * 2.237)} mph`);
   }
 
@@ -3677,7 +4163,7 @@ class ThirdPersonControllerManager {
     p.position.x += ch.vx * dt;
     p.position.z += ch.vz * dt;
     // (as the person, so the town's edge remembers them as it does on foot)
-    this.resolveHorizontalCollision(p.position, 0.48, null, p);
+    this.resolveHorizontalCollision(p.position, WALK_RADIUS, null, p);
     // free fall, then the canopy's drag down to about 5 m/s
     p.verticalVel = Math.max(-50 + 16 * ch.track, p.verticalVel - 14.5 * dt);
     if (p.verticalVel < -50 + 16 * ch.track) p.verticalVel += (-50 + 16 * ch.track - p.verticalVel) * Math.min(1, dt * 2);
@@ -3721,9 +4207,33 @@ class ThirdPersonControllerManager {
     const sh = p._footShadow ??= p.mesh.children.find((c) => c.renderOrder === 998);
     if (!sh) return;
     const up = Math.max(0, p.position.y - groundY);
-    sh.position.y = 0.02 - up;
+    if (up < 6) {
+      const { x, z } = p.position;
+      // Cache the world normal within 5 cm, but still rotate it when turning in place.
+      const sample = this._shadowSample ??= new THREE.Vector3(Infinity, Infinity, Infinity);
+      const normal = this._shadowNormal ??= new THREE.Vector3();
+      if ((x - sample.x) ** 2 + (z - sample.z) ** 2 > 0.05 ** 2 || Math.abs(groundY - sample.y) > 0.05) {
+        sample.set(x, groundY, z);
+        // Keep the span shorter than a typical stair tread. Unequal rises on
+        // either axis indicate a step or corner, so flatten the whole patch.
+        const r = 0.12;
+        const y = this.personFloor(x, z, true);
+        this._shadowLift = Math.abs(y - groundY) < .26 ? y - groundY : 0;
+        const left = y - this.personFloor(x - r, z, true);
+        const right = this.personFloor(x + r, z, true) - y;
+        const back = y - this.personFloor(x, z - r, true);
+        const front = this.personFloor(x, z + r, true) - y;
+        if (Math.abs(left - right) <= 0.05 && Math.abs(back - front) <= 0.05) {
+          normal.set(-left - right, 2 * r, -back - front).normalize();
+        } else normal.set(0, 1, 0);
+      }
+      const vertical = this._shadowUp ??= new THREE.Vector3(0, 1, 0);
+      const local = this._shadowLocal ??= new THREE.Vector3();
+      sh.quaternion.setFromUnitVectors(vertical, local.copy(normal).applyAxisAngle(vertical, -p.heading));
+    }
+    sh.position.y = groundY - p.position.y + (this._shadowLift || 0) + .013;
     sh.visible = up < 6;
-    sh.scale.setScalar(1 + up * 0.15);
+    sh.scale.setScalar(1.26 + up * 0.15);
     sh.material.opacity = 1;
     sh.updateMatrixWorld(true);
   }
@@ -3747,12 +4257,30 @@ class ThirdPersonControllerManager {
   // What the player got out of while it was moving: the car rolls on, slowing, until it stops or hits something; the
   // helicopter, its rotor still turning, sinks to the ground
   coastEmpty(dt) {
+    // The regular bicycle stops being driven on impact, even if its
+    // wheels are still in the air. Let it finish the drop.
+    const b = this.entities.cyclist;
+    if (b?.fall && b.airborne && this.activeMode !== 'cyclist') {
+      const floor = this.getGroundHeight(b.position.x, b.position.z, 'cyclist');
+      b.vy = Math.min(0, b.vy || 0) - 9.8 * dt;
+      b.position.y = Math.max(floor, b.position.y + b.vy * dt);
+      if (b.position.y <= floor) {
+        b.airborne = false;
+        b.vy = b.flightTime = 0;
+      }
+    }
     const c = this.entities.car;
     // (got out of with the nitrous open or through a burnout: it shuts, its flame out, and the wheels stop)
     if (c && this.activeMode !== 'car' && (c.nos?.on || c.burnout)) {
       if (c.nos) { c.nos.on = 0; c.nos.wanted = c.nos.closed = false; }
       c.nosFlames?.userData.update(0);
       c.burnout = c.spinSpeed = 0;
+    }
+    if (c?.wheelieShown && this.activeMode !== 'car') {
+      c.chassisPivot.rotation.x += c.wheelieShown;
+      c.chassisPivot.position.y = c.heaveY;
+      c.wheelieShown = 0;
+      this.wheelie(c, dt, 0, 0);
     }
     if (c?.coasting && this.activeMode !== 'car') {
       // (riding out a crash, it's the simulation that moves it: tumbleStep)
@@ -3811,6 +4339,7 @@ class ThirdPersonControllerManager {
   getOnBus(ride) {
     const p = this.entities.person;
     p.onBus = true;
+    p.busFrame = ride.frame;
     p.walkCamera = true;
     p.chaseDistance = 17;
     p.chaseHeight = 4.2;
@@ -3826,6 +4355,7 @@ class ThirdPersonControllerManager {
     const p = this.entities.person;
     if (!p.onBus) return;
     p.onBus = false;
+    p.busFrame = null;
     this.walkCamera(p);
     if (ride) {
       p.position.set(ride.doorX, this.getGroundHeight(ride.doorX, ride.doorZ, 'person'), ride.doorZ);
@@ -3839,24 +4369,54 @@ class ThirdPersonControllerManager {
 
   // Sitting on a bench, a chair or the bleachers (seats.js, from enterOrExit): the hips on the seat and the feet on the
   // ground or the footboard before it, facing the way it faces; up again (standUp) with the same press, a step on the
-  // stick or a jump, back where they stood
+  // stick or a jump. Claim a place before taking the first step.
   sitDown(seat) {
     const p = this.entities.person;
-    const footY = seat.y == null ? p.position.y : seat.y - 0.44;
+    if (p.sitting || seat.taken || seat.busy?.() || !seatInPlace(seat)) return;
+    const footY = seat.baseY ?? (seat.y == null ? p.position.y : seat.y - 0.44);
     const hipY = seat.y == null ? 0.47 : seat.y - footY;
-    p.sitting = { seat, hipY, from: { x: p.position.x, y: p.position.y, z: p.position.z }, settle: 0 };
-    p.position.set(seat.x, footY, seat.z);
-    p.heading = seat.yaw;
+    const footOffsets = seatFooting(seat, hipY, (x, z) => this.personFloor(x, z, true), p.rig?.s);
+    const st = p.sitting = { seat, hipY, footOffsets, from: { x: p.position.x, y: p.position.y, z: p.position.z, heading: p.heading }, settle: 0 };
+    seat.taken = p;
+    st.motion = benchMove(this, p, st);
+    if (st.motion) benchPose(p, st, 0);
+    else {
+      p.position.set(seat.x, footY, seat.z);
+      p.heading = seat.yaw;
+    }
     p.speed = p.verticalVel = 0;
     p.grounded = true;
     log(`[seats] sat down on a ${seat.kind === 'bleacher' ? 'bleacher' : seat.kind}`);
   }
+  // A normal stride needs more clearance than a foot tucked up
+  // against a bench. Hand control back at the first clear stance.
+  canStandAt({ x, y, z }) {
+    const shape = collisionBody('person', .48, 0, .012);
+    const inBowl = carSurface(x, z) !== null;
+    for (const c of this.nearColliders(x, z, 1)) {
+      if (this._personStanding?.has(c) || (inBowl && isStadium(c))) continue;
+      if (buildingContact(c, x, y, z, shape)) return false;
+    }
+    return true;
+  }
+  releaseSeat(p) {
+    const seat = p.sitting.seat;
+    if (seat.taken === p) seat.taken = null;
+    p.sitting = null;
+    p.rig.placed = false;
+  }
   standUp() {
     const p = this.entities.person;
     if (!p.sitting) return;
-    const { from } = p.sitting;
-    p.sitting = null;
-    p.position.set(from.x, from.y, from.z);
+    if (p.sitting.motion) rise(this, p, p.sitting);
+    else this.finishStanding(p);
+  }
+  finishStanding(p) {
+    const { seat, from, motion } = p.sitting;
+    // Resume a sheltered approach without turning through the glass.
+    if (seat.covered) p.heading = from.heading;
+    this.releaseSeat(p);
+    if (!motion) p.position.set(from.x, from.y, from.z);
     p.speed = p.verticalVel = 0;
     p.rig.reset(p.position.x, p.position.z, p.heading, personGround, this);
     log('[seats] stood up');
@@ -3971,29 +4531,77 @@ class ThirdPersonControllerManager {
   // perch's pose (pedestrians.js) for sitting: hips on the seat, sitting back a little, hands on the thighs, feet
   // flat a shin's length ahead
   _sitPose(st) {
+    if (st.motion) return st.motion.pose;
     const h = st.hipY, o = this._sitPoseObj || (this._sitPoseObj = { hip: [0, 0, 0], shoulder: [0, 0, 0], hand: [0, 0, 0], foot: [0, 0, 0], standing: false });
     o.hip[1] = h; o.hip[2] = -0.04;
     o.shoulder[1] = h + 0.52; o.shoulder[2] = -0.1;
     o.hand[0] = 0.16; o.hand[1] = h + 0.13; o.hand[2] = 0.3;
+    o.footOffsets = st.footOffsets;
     o.foot[0] = 0.13; o.foot[1] = 0.07; o.foot[2] = Math.min(0.5, 0.2 + h * 0.62);
     return o;
+  }
+
+  wantsRun(s) {
+    const held = !!(this.keys.boost && this.keys.forward);
+    // Like the superbike, wait for a release after emptying the meter.
+    // Otherwise the first trace of charge starts another tiny burst.
+    if (!held) s.empty = false;
+    return held && !s.empty && s.left > 0;
+  }
+
+  spendStamina(s, dt, running) {
+    if (s.available && running) {
+      s.running = true;
+      s.left = Math.max(0, s.left - dt / FOOT.seconds);
+      if (!s.left) s.empty = true;
+    } else {
+      catchBreath(s, dt);
+    }
   }
 
   updatePerson(dt) {
     if (dt <= 0) return;
     const p = this.entities.person;
+    const s = p.stamina ??= { left: 1 };
+    const run = this.wantsRun(s);
+    s.available = !!this.movePerson(p, dt, run);
+    this.spendStamina(s, dt, run && p.speed > FOOT.walk && !p.launched);
+  }
+
+  // Return true only when controlling our stride. Check actual speed
+  // after collisions so pushing into a wall doesn't cost stamina.
+  movePerson(p, dt, run) {
+    if (p.sled) return; // sledding.js moves the rider and the runners together
     // lined up over a golf ball (golf-play.js places and poses them)
-    if (p.golf || p.fishing) { p.speed = p.verticalVel = 0; p.grounded = true; return; }
+    if (p.golf || p.fishing || p.hookGame) { p.speed = p.verticalVel = 0; p.grounded = true; return; }
     if (p.sitting) {
-      const st = p.sitting, seat = st.seat;
+      const st = p.sitting, seat = st.seat, m = st.motion, at = m ?? seat;
       // moved off it some other way (a teleport, a reset), or the seat knocked over under them: no longer sitting
-      if (seat.box?.knock?.down || Math.hypot(p.position.x - seat.x, p.position.z - seat.z) > 0.3 || this.activeMode !== 'person') { p.sitting = null; p.rig.placed = false; }
+      if (p.fallen || !seatInPlace(seat) || Math.hypot(p.position.x - at.x, p.position.z - at.z) > 0.3 || this.activeMode !== 'person') this.releaseSeat(p);
       else {
         st.settle = Math.min(1, st.settle + dt * 1.2);
         p.speed = p.verticalVel = 0;
         const k = this.keys;
-        if (st.settle > 0.35 && (k.up || Math.max(k.forward || 0, k.backward || 0, k.left || 0, k.right || 0) > 0.5)) this.standUp();
-        else return;
+        const move = st.settle > .35 && (k.up || Math.max(k.forward || 0, k.backward || 0, k.left || 0, k.right || 0) > .5);
+        if (m) {
+          if (move) {
+            if (!m.leaving) rise(this, p, st);
+            st.motion.quick = true;
+            if (k.up) st.motion.jump = true;
+          }
+          const step = st.motion;
+          if (step.leaving || step.t < step.duration) {
+            benchPose(p, st, step.quick ? dt * 2.45 : dt);
+            if (p.mesh) this.groundShadow(p, p.position.y);
+            if (step.leaving && (!step.t || (step.quick && step.t < step.walk && step.planted && this.canStandAt(p.position)))) {
+              this.finishStanding(p);
+              if (step.jump) p.jumpPrep = .085;
+            }
+          }
+          return;
+        }
+        if (!move) return;
+        this.finishStanding(p);
       }
     }
     if (p.swing && this.updateSwing(dt)) return;
@@ -4012,6 +4620,7 @@ class ThirdPersonControllerManager {
       p.cameraTargetOffset.y += ((down ? -1.3 : WALK_CAMERA.y) - p.cameraTargetOffset.y) * e;
     }
     if (p.fallen) {
+      p.prevX = p.position.x; p.prevZ = p.position.z;
       if (p.fallen.getUp < 0) {
         // Lamp: up again soon once the body comes to rest (0.4 s still), a splat a moment longer (`wait`), so the player
         // isn't left lying there waiting
@@ -4022,7 +4631,10 @@ class ThirdPersonControllerManager {
         }
         p.position.x = p.rig.x;
         p.position.z = p.rig.z;
-      } else if ((p.fallen.getUp += dt) > PEDESTRIAN_DIVE_DURATION - DIVE_GET_UP) p.fallen = null;
+      } else if ((p.fallen.getUp += dt) > PEDESTRIAN_DIVE_DURATION - DIVE_GET_UP) {
+        p.fallen = null;
+        if (this.dog?.companion?.mode === 'person') this.setMode('dog');
+      }
       p.speed = p.verticalVel = 0;
       this.personRoof(p.position.x, p.position.z, p.position.y);
       p.position.y = this.personFloor(p.position.x, p.position.z);
@@ -4030,7 +4642,7 @@ class ThirdPersonControllerManager {
     }
     // in water over their head they swim: slower, turning slower, held at the surface; out where it's shallow again
     const swimming = !!p.swimming;
-    const maxSpeed = swimming ? 2.6 : 8.2;
+    const maxSpeed = swimming ? 2.6 : run ? FOOT.run : FOOT.walk;
     const turnRate = swimming ? 1.7 : 2.6;
 
     let targetSpeed = 0;
@@ -4040,6 +4652,7 @@ class ThirdPersonControllerManager {
     if (this.keys.left) p.heading += turnRate * dt * this.keys.left;
     if (this.keys.right) p.heading -= turnRate * dt * this.keys.right;
 
+    targetSpeed = stairSpeed(p, targetSpeed, this.stairAt);
     const accelerating = Math.abs(targetSpeed) > Math.abs(p.speed) && p.speed * targetSpeed >= 0;
     const acceleration = accelerating ? 5.5 * Math.abs(targetSpeed) / maxSpeed : 12;
     // flying off a swing (leaveSwing), they carry its speed until they land
@@ -4056,7 +4669,7 @@ class ThirdPersonControllerManager {
     const nextZ = prevZ + cosH * p.speed * dt;
     p.position.x = nextX;
     p.position.z = nextZ;
-    this.resolveHorizontalCollision(p.position, 0.48, null, p);
+    this.resolveHorizontalCollision(p.position, WALK_RADIUS, null, p);
     // walking into a parked car, leaning on it: it's pushed (pushParked)
     if (this.parkedCars && !p.jumping && (this.keys.forward || 0) > 0.3) this.pushParked(p, sinH, cosH, dt);
 
@@ -4130,6 +4743,7 @@ class ThirdPersonControllerManager {
     }
     this.groundShadow(p, groundY);
     p.grounded = !p.jumping && !(p.jumpPrep > 0);
+    return true;
   }
 
   updateCar(dt) {
@@ -4148,8 +4762,13 @@ class ThirdPersonControllerManager {
     if (this.keys.forward) throttle = this.keys.forward;
     else if (this.keys.backward) throttle = -this.keys.backward;
 
-    // Space, the controller's A, the touch button: the handbrake locks the back wheels
-    const handbrakeInput = +(this.keys.up || 0);
+    // On motorbikes Space / A pulls up the front. The rear stays planted under normal braking.
+    const motorbike = c.bike && !c.quiet;
+    const plantedBike = motorbike || !!c.bmx;
+    const handbrakeInput = plantedBike ? 0 : +(this.keys.up || 0);
+    if (plantedBike && this.keys.backward) throttle = -this.keys.backward;
+    // (Space / A alone on a motorbike opens the throttle with the wheelie: no need to hold W as well)
+    if (motorbike && this.keys.up && !this.keys.backward) throttle = Math.max(throttle, +this.keys.up);
     const braking = c.speed * throttle < 0 || handbrakeInput > 0;
     // a burnout: the brake (or the handbrake) and the throttle together, stopped, in a car with an engine. The car is
     // held where it is while its back wheels spin, smoking and laying rubber; let the brake go with the throttle still
@@ -4171,11 +4790,16 @@ class ThirdPersonControllerManager {
     const nos = c.nos;
     let P = D;
     if (nos) {
-      const want = !!this.keys.boost && throttle > 0.3 && c.speed > 2 && nos.left > 0 && !c.airborne && !c.tumble;
+      const bottle = motorbike ? SUPERBIKE_NOS : NOS;
+      // The bike recharges between short pulls. When empty, require a release to avoid
+      // fluttering the jets on and off as the first tiny amount comes back.
+      if (motorbike && !this.keys.boost) nos.empty = false;
+      const want = !!this.keys.boost && throttle > 0.3 && c.speed > 2 && nos.left > 0 && !nos.empty && !c.airborne && !c.tumble;
       // under a gas station's canopy, stopped or creeping (main.js sets `pump`): filled in about a second, the gas
       // hissing in (audio-system.js nitrous), and a puff of vapour as it's full (`vented`, counted: skid-effects.js)
       const filling = !want && nos.pump && nos.left < 1 && Math.abs(c.speed) < 9;
-      nos.left = want ? Math.max(0, nos.left - dt / NOS.seconds) : Math.min(1, nos.left + dt / (filling ? NOS.pump : NOS.refill));
+      nos.left = want ? Math.max(0, nos.left - dt / bottle.seconds) : Math.min(1, nos.left + dt / (filling ? bottle.pump : bottle.refill));
+      if (motorbike && !nos.left) nos.empty = true;
       if (filling && nos.left >= 1) nos.vented = (nos.vented || 0) + 1;
       nos.filling = filling && nos.left < 1;
       nos.on += ((want ? 1 : 0) - nos.on) * (1 - Math.exp(-dt * (want ? 7 : 5)));
@@ -4187,9 +4811,9 @@ class ThirdPersonControllerManager {
         if (P._for !== D) for (const key in P) delete P[key];
         Object.assign(P, D);
         P._for = D;
-        P.acceleration = D.acceleration * (1 + NOS.pull * nos.on);
-        P.powerSpeed = D.powerSpeed * (1 + NOS.pull * nos.on);
-        P.speed = D.speed * (1 + NOS.top * nos.on);
+        P.acceleration = D.acceleration * (1 + bottle.pull * nos.on);
+        P.powerSpeed = D.powerSpeed * (1 + bottle.pull * nos.on);
+        P.speed = D.speed * (1 + bottle.top * nos.on);
       }
     }
 
@@ -4199,7 +4823,9 @@ class ThirdPersonControllerManager {
     if (this.keys.left) steerInput = this.keys.left;
     if (this.keys.right) steerInput = -this.keys.right;
     // the front light in a wheelie: the bars do much less
-    if (c.wheelie) steerInput *= 1 - 0.65 * Math.min(1, c.wheelie / 0.12);
+    const bars = steerInput;
+    if (c.bmx) steerInput = c.bmx.input(c, this.keys, bars, dt);
+    if (c.wheelie) steerInput *= 1 - 0.62 * Math.min(1, c.wheelie / 0.32);
 
     // a trailer shoved since the last step (traffic.js runs into it): the push goes on through the hitch
     const tr = c.trailer;
@@ -4217,7 +4843,9 @@ class ThirdPersonControllerManager {
     const step = dt / steps;
     const steerResponse = 1 - Math.exp(-D.steer * step);
     const yawResponse = 1 - Math.exp(-(D.yaw || 11) * step);
-    const tireResponse = 1 - Math.exp(-4 * step);
+    // A motorbike tracks its front wheel much more closely than a drifting car. Still limit
+    // the force to the available grip so an impact or a slick patch can move it sideways.
+    const tireResponse = 1 - Math.exp(-(plantedBike ? 18 : 4) * (1 - 0.65 * (D.slick || 0)) * step);
     let lockedNow = 0;
     // what's near is gathered once for every step, as far as the car can go this frame at any heading (a copy: other
     // lookups reuse nearColliders' list)
@@ -4226,7 +4854,16 @@ class ThirdPersonControllerManager {
     gathered.gx = prevX; gathered.gz = prevZ;
     gathered.r = b0.extX + b0.extZ + 6 + (Math.abs(c.speed) + Math.hypot(c.vx || 0, c.vz || 0)) * dt + 0.5;
     gathered.list.length = 0;
-    for (const k of this.nearColliders(prevX, prevZ, gathered.r)) gathered.list.push(k);
+    if (c.logs) c.logs.length = 0;
+    for (const k of this.nearColliders(prevX, prevZ, gathered.r)) {
+      gathered.list.push(k);
+      if (k.knock?.log && !k.knock.log.propped && c.axles && !c.trailer && prevX + 5 > k.minX && prevX - 5 < k.maxX && prevZ + 5 > k.minZ && prevZ - 5 < k.maxZ) {
+        (c.logs ??= []).push(k.knock.log);
+        if (k.knock.log.arm) c.logs.push(k.knock.log.arm);
+        if (k.knock.log.bars) c.logs.push(...k.knock.log.bars);
+      }
+    }
+    if (c.logs && !c.logs.length) clearLogContact(c);
     for (let i = 0; i < steps; i++) {
       const sin = Math.sin(c.heading), cos = Math.cos(c.heading);
       const vx = sin * c.speed + c.vx, vz = cos * c.speed + c.vz;
@@ -4251,13 +4888,14 @@ class ThirdPersonControllerManager {
       const used = Math.min(Math.abs(tireAcceleration), 0.7 * G);
       const grip = air ? 0 : Math.sqrt(G ** 2 - used ** 2);
       // A handbrake slide preserves steering while reducing lateral grip; fade it out at low speed.
-      const handbrake = Math.max(locked, forward * throttle < 0 ? Math.abs(throttle) * Math.min(1, Math.abs(forward) / 5) : 0);
+      const handbrake = Math.max(locked, !plantedBike && forward * throttle < 0 ? Math.abs(throttle) * Math.min(1, Math.abs(forward) / 5) : 0);
       // The back tires let go: the muscle car's under heavy throttle in a bend (`loose`), any car's still spinning off a
       // burnout, and the nitrous opened in a drift trims what they have (about 15%), so the slide runs on
       const v = Math.abs(forward);
       // (going forward, and fading out from about 65 to 110 mph)
-      const power = D.loose && throttle > 0.6 && !locked && forward > 0
-        ? D.loose * (throttle - 0.6) / 0.4 * Math.min(1, Math.abs(steerInput) / 0.6) * Math.min(1, Math.max(0, (v - 4) / 6)) * Math.min(1, Math.max(0, 1 - (v - 30) / 20)) : 0;
+      const t0 = 0.6 - 0.3 * (D.slick || 0);
+      const power = D.loose && throttle > t0 && !locked && forward > 0
+        ? D.loose * Math.min(1, (throttle - t0) / 0.4) * Math.min(1, Math.abs(steerInput) / 0.6) * Math.min(1, Math.max(0, (v - 4) / 6)) * Math.min(1, Math.max(0, 1 - (v - 30) / 20)) : 0;
       const nosDrift = nos?.on && (c.skid || 0) > 0.2 ? 0.15 * nos.on : 0;
       const tail = (1 - 0.6 * power) * (1 - nosDrift) * (1 - 0.35 * c.burnout);
       // the grand tourer at freeway speed: calmer steering and tires holding harder
@@ -4266,13 +4904,15 @@ class ThirdPersonControllerManager {
       const steeringGrip = air ? 0 : (grip + (G - grip) * handbrake) * (1 + 0.8 * locked);
 
       // Full lock at parking speeds, progressively less steering at road speeds (and more again with the downforce)
-      const turn = D.wheelbase * D.cornering * downforce;
+      const turn = D.wheelbase * (plantedBike ? Math.min(D.cornering, Math.max(2, v) * D.maxYaw) : D.cornering) * downforce;
       const maxSteer = Math.atan(turn / Math.max(speed * speed, turn / Math.tan(D.lock || 0.60)));
       c.steerAngle += (steerInput * maxSteer - c.steerAngle) * steerResponse;
       // (the loose tail swings the car round the way it's steered, never harder back the other way: caught with
       // opposite lock it settles, it doesn't snap into a slide the other way)
       const swing = c.steerAngle * c.angularVel >= 0 ? power : 0;
-      const yawLimit = steeringGrip / Math.max(2, Math.abs(speed)) * (1 + 1.5 * locked + 0.9 * swing) / (1 + 0.3 * calm);
+      const yawGrip = steeringGrip / Math.max(2, Math.abs(speed));
+      const yawLimit = plantedBike ? Math.min(D.maxYaw, yawGrip)
+        : yawGrip * (1 + 1.5 * locked + 0.9 * swing) / (1 + 0.3 * calm);
       const targetYaw = Math.max(-yawLimit, Math.min(yawLimit, speed * Math.tan(c.steerAngle) / D.wheelbase * (1 + 1.2 * locked + 0.6 * swing) / (1 + 0.35 * calm)));
       // Collision spin remains part of the yaw velocity; the tires gradually regain control.
       const yawStep = steeringGrip * 1.4 * step;
@@ -4301,16 +4941,11 @@ class ThirdPersonControllerManager {
       const turnRate = (nextSin * cos - nextCos * sin) / step;
       // (a pedal bike or scooter taken from the lane, `quiet`, leans gently and eases into it, as the player's own
       // bicycle does; a motorbike can lay right over, and snaps into it)
-      const pedal = c.bike && c.quiet, lean = pedal ? 0.34 : 0.85;
+      const pedal = c.bike && c.quiet, lean = c.bmx ? .49 : pedal ? 0.34 : 0.85;
       const targetRoll = c.bike ? Math.max(-lean, Math.min(lean, -Math.atan(c.speed * turnRate / 9.8)))
         : Math.max(-0.09, Math.min(0.09, correction / step * D.roll));
-      c.pitchVel += ((targetPitch - c.chassisPivot.rotation.x) * 68 - c.pitchVel * 11.2) * step;
-      c.rollVel += ((targetRoll - c.chassisPivot.rotation.z) * (pedal ? 14 : 68) - c.rollVel * (pedal ? 7.5 : 11.2)) * step;
-      c.chassisPivot.rotation.x = Math.max(-0.22, Math.min(0.22, c.chassisPivot.rotation.x + c.pitchVel * step));
-      const rollMax = pedal ? 0.34 : c.bike ? 0.85 : 0.26;
-      c.chassisPivot.rotation.z = Math.max(-rollMax, Math.min(rollMax, c.chassisPivot.rotation.z + c.rollVel * step));
-      c.heaveVel += (-c.heaveY * 85 - c.heaveVel * 12) * step;
-      c.heaveY = Math.max(-0.08, Math.min(0.14, c.heaveY + c.heaveVel * step));
+      if (c.logs) this.driveOverLogs(c);
+      stepSuspension(c, targetPitch, targetRoll, pedal, step);
     }
     // sliding sideways fast onto a curb, the wheels leading the slide are tripped by it: played out as a rigid body
     // (startTumble, tumbleStep), up onto two wheels and maybe over
@@ -4326,6 +4961,7 @@ class ThirdPersonControllerManager {
       }
     }
     this.carVertical(c, dt, prevX, prevZ);
+    if (c === this.entities.car && this.carLook?.cargo) this.carryCargo(c, dt);
     if (c.trailer) this.poseTrailer(c, dt);
     // a wheel run through a pothole (potholes.js): the body drops and kicks on that corner, and the hands feel it
     if (this.potholes && !c.airborne && Math.abs(c.speed) > 2) {
@@ -4389,7 +5025,8 @@ class ThirdPersonControllerManager {
       }
     }
     c.chassisPivot.position.y = c.heaveY;
-    if (c.bike) this.wheelie(c, dt, throttle);
+    if (motorbike) this.wheelie(c, dt, throttle, bars);
+    if (c.bmx) c.bmx.pose(c, this, dt);
     this.feelRoad(c, dt, throttle);
     // how hard the back tires are sliding (skid-effects.js): locked by the handbrake, or the tail slipping sideways
     // (and the back wheels spinning through a burnout)
@@ -4402,6 +5039,17 @@ class ThirdPersonControllerManager {
     }
 
     const forwardDist = (c.position.x - prevX) * Math.sin(c.heading) + (c.position.z - prevZ) * Math.cos(c.heading);
+    if (motorbike) {
+      if (c.wheelie > .1 && !c.airborne) {
+        if (!c.wheelieCounting) c.wheelieDistance = 0;
+        c.wheelieDistance += Math.max(0, forwardDist);
+        c.wheelieTime = 1.5;
+        c.wheelieCounting = true;
+      } else {
+        c.wheelieTime = Math.max(0, (c.wheelieTime || 0) - dt);
+        c.wheelieCounting = false;
+      }
+    }
     const rawWheelStep = forwardDist / (c.wheelRadius || 0.35);
     const wheelStep = Math.sign(rawWheelStep) * Math.min(Math.abs(rawWheelStep), 0.48);
     c.wheelSpin = (c.wheelSpin + wheelStep) % (Math.PI * 2);
@@ -4415,21 +5063,22 @@ class ThirdPersonControllerManager {
     if (c.special) stepSpecial(c, dt, this);
   }
 
-  // A motorbike's nitrous lifts its front: held with the throttle wide, the front comes up to about 20 degrees and is
-  // held there, a little restless; let go, or out of nitrous, and it comes back down under its own weight, landing with
-  // a thump that's felt (and heard: audio-system.js ownCar, counted in `thumps`). Pivoting on the back tire's patch on
-  // the road, laid over the bike's own pitch as it's drawn (`wheelieShown`, taken off at the start of the next step)
-  wheelie(c, dt, throttle) {
-    const nos = c.nos;
+  // Hold Space / A while riding. The front lifts with a little road speed, drops with the
+  // throttle closed or the brake on, and comes down early if the rider banks into a turn.
+  wheelie(c, dt, throttle, steer) {
     let w = c.wheelie || 0, v = c.wheelieVel || 0;
-    if (!nos && !w) return;
-    c.wheelieClock = (c.wheelieClock || 0) + dt;
-    const up = nos && nos.on > 0.3 && throttle > 0.6 && !c.airborne && !c.tumble && c.speed > 3 && c.speed < 45;
-    const target = up ? 0.36 * Math.min(1, nos.on * 1.4) * (0.92 + 0.08 * Math.sin(c.wheelieClock * 2.3)) : 0;
-    // lifted against a stiff, damped spring and held there; let go, it eases over and then falls the rest of the way
-    // under its own weight
-    v += (target >= w ? (target - w) * 16 - v * 7 : (target - w) * 3 - 4.5 * Math.min(1, (w - target) / 0.08) - v * 0.8) * dt;
-    w += v * dt;
+    const lift = this.keys.up && throttle > 0 && !this.keys.backward && !c.airborne && !c.tumble && c.speed > 1;
+    if (!lift && !w) return;
+    const speed = Math.min(1, (c.speed - 1) / 3, Math.max(0, (c.drive.speed - c.speed) / 12));
+    const turn = Math.max(Math.abs(steer), Math.abs(c.chassisPivot.rotation.z));
+    const target = lift ? c.drive.lift * speed * Math.min(1, throttle * 1.5) * (1 - 0.78 * turn) : 0;
+    // A quick pull, then balance. The last few inches fall freely for a single, speed-dependent thump.
+    const n = Math.max(1, Math.ceil(dt * 120)), h = dt / n;
+    for (let i = 0; i < n; i++) {
+      v += (target > 0 ? (target - w) * 47 - v * 11 : -8.8 - v * 1.9) * h;
+      w += v * h;
+      if (w <= 0) break;
+    }
     if (w <= 0) {
       if (v < -0.5 && c === this.entities.car && !c.airborne) {
         const s = Math.min(1, -v / 2.4);
@@ -4437,7 +5086,7 @@ class ThirdPersonControllerManager {
         c.pitchVel += 1.4 * s;
         c.thumps = (c.thumps || 0) + 1;
         if (this.activeMode === 'car') {
-          rumble(this.padIndex ?? 0, Math.min(1, 0.3 + 0.5 * s), Math.min(1, 0.35 + 0.45 * s), 0.12);
+          rumble(0, Math.min(1, 0.3 + 0.5 * s), Math.min(1, 0.35 + 0.45 * s), 0.12);
           this.jolt = Math.max(this.jolt || 0, 0.15 * s);
         }
       }
@@ -4445,10 +5094,12 @@ class ThirdPersonControllerManager {
     }
     c.wheelie = w; c.wheelieVel = v;
     if (!w) return;
-    // turned up about the back tire's patch: the bike's middle rises as the back of it would sink
-    const back = c.wheels?.find((x) => !x.isFront)?.steerPivot.position.z ?? -0.7;
-    c.chassisPivot.rotation.x -= w;
-    c.chassisPivot.position.y += -back * Math.sin(w);
+    // Keep the rear axle at its original height as the chassis rotates up around it.
+    const before = c.chassisPivot.rotation.x;
+    const after = before - w;
+    c.chassisPivot.rotation.x = after;
+    c.chassisPivot.position.y += 0.5 * c.drive.wheelbase * (Math.sin(before) - Math.sin(after))
+      + c.wheelRadius * (Math.cos(before) - Math.cos(after));
     c.wheelieShown = w;
   }
 
@@ -4475,7 +5126,7 @@ class ThirdPersonControllerManager {
         c.nosFlames.userData.pop(kind.size * (0.75 + Math.random() * 0.45));
         c.pops = (c.pops || 0) + 1;
         c.popRowdy = kind.rowdy;
-        if (c === this.entities.car && this.activeMode === 'car') rumble(this.padIndex ?? 0, kind.rowdy ? 0.22 : 0.12, kind.rowdy ? 0.35 : 0.22, 0.05);
+        if (c === this.entities.car && this.activeMode === 'car') rumble(0, kind.rowdy ? 0.22 : 0.12, kind.rowdy ? 0.35 : 0.22, 0.05);
       }
       c.sinceHard = throttle > 0.6 ? 0 : (c.sinceHard ?? 9) + dt;
       c.popHeld = throttle > 0.6 ? (c.popHeld || 0) + dt : c.sinceHard < 0.25 ? c.popHeld || 0 : 0;
@@ -4496,7 +5147,7 @@ class ThirdPersonControllerManager {
     const sn = Math.sin(c.heading), cs = Math.cos(c.heading);
     let roof = -Infinity;
     for (const k of this.nearColliders(x, z, 4)) {
-      if (isStadium(k) || k.stand || k.thin || k.knock || k.parked || k.onHit || k.maxY < lastY - 40 || k.maxY - (k.minY ?? 0) < 2.2) continue;
+      if (isStadium(k) || k.stand || k.thin || k.knock || k.parked || k.onHit || k.maxY < lastY - 40 || (!k.deck && k.maxY - (k.minY ?? 0) < 2.2)) continue;
       let top = -Infinity;
       for (const [s, f] of CAR_CORNERS) top = Math.max(top, roofHeightAt(k, x + cs * s + sn * f, z - sn * s + cs * f));
       if (!Number.isFinite(top) || top > lastY + 0.6) continue;
@@ -4515,7 +5166,8 @@ class ThirdPersonControllerManager {
     standing.clear();
     let roof = -Infinity;
     for (const k of this.nearColliders(x, z, 2)) {
-      if (isStadium(k) || k.stand || k.stepOn || k.thin || k.knock || k.parked || k.onHit || k.maxY < lastY - 40 || k.maxY - (k.minY ?? 0) < 2.2) continue;
+      // (a `deck`, a walk-in shop's floor, step or roof: more-landmarks.js, is stood on however thin)
+      if (k.maxY < lastY - 40 || !isBuildingSolid(k)) continue;
       const top = roofHeightAt(k, x, z);
       if (!Number.isFinite(top) || top > lastY + 0.6) continue;
       standing.add(k);
@@ -4524,8 +5176,9 @@ class ThirdPersonControllerManager {
     return roof;
   }
   // What the player on foot stands on at (x, z): the ground (getGroundHeight), or the roof they came down on
-  personFloor(x, z) {
-    let y = this.getGroundHeight(x, z, 'person');
+  personFloor(x, z, visual = false) {
+    let y = this.getGroundHeight(x, z, 'person', undefined, visual);
+    if (BANKS.length) y += bankLift(x, z); // (up and over a sledding hill's snow bank)
     if (this._personStanding?.size) for (const k of this._personStanding) y = Math.max(y, roofHeightAt(k, x, z));
     return y;
   }
@@ -4565,12 +5218,91 @@ class ThirdPersonControllerManager {
 
   // Whether (x, y, z) is inside something solid the follow cameras shouldn't go into (cameras.js): a building's walls,
   // under its roof; not a tree, a post, a parked car, the stadium's bowl or the bleachers
+  // Non-destructive contacts for paws and the people keeping up with them.
+  // Same OBBs and polygon walls as the car. No damage or knock-down path.
+  dogContact(pos, radius, height, test = false, skip = null) {
+    const body = dogBody;
+    body.radius = body.extX = body.extZ = radius;
+    body.top = height;
+    const list = this.nearColliders(pos.x, pos.z, radius + .32, false);
+    let obstacle = null;
+    const car = this.entities.car;
+    const own = skip === car ? null : dogCarAt(car,pos,radius);
+    for (let i = own ? -1 : 0; i < list.length; i++) {
+      const c = i < 0 ? own : list[i];
+      if (c === skip || c.dogGate || c.knock?.down || pos.x+radius <= c.minX || pos.x-radius >= c.maxX ||
+          pos.z+radius <= c.minZ || pos.z-radius >= c.maxZ) continue;
+      if (c.stepOn && c.stepOn(pos.x, pos.z, pos.y, 'person', .3)) continue;
+      if (!buildingContact(c, pos.x, pos.y, pos.z, body, dogHit)) continue;
+      if (test) return c;
+      pos.x += dogHit.nx * dogHit.depth;
+      pos.z += dogHit.nz * dogHit.depth;
+      obstacle = c;
+    }
+    return obstacle;
+  }
+
+  // A nose-height camera gets lost behind parked cars and fences that
+  // the normal walking camera looks right over. Sweep one local list for
+  // the lens rather than doing a sorted grid query for every sample.
+  dogSight(p, eye) {
+    const dx = eye.x-p.x, dz = eye.z-p.z, dy = eye.y-p.y-.39;
+    const len = Math.hypot(dx,dz);
+    const list = this.nearColliders(p.x,p.z,len+.16,false);
+    const body = dogBody;
+    body.radius = body.extX = body.extZ = body.top = .116;
+    const count = Math.ceil(len*6);
+    let clear = count;
+    const own = dogCarAt(this.entities.car,p,len+.16);
+    for (let j = own ? -1 : 0; j < list.length; j++) {
+      const b = j < 0 ? own : list[j];
+      if (b.knock?.down || b.dogGate || b.stepOn || b.dogLog ||
+          b.minX > Math.max(eye.x,p.x)+.13 || b.maxX < Math.min(eye.x,p.x)-.13 ||
+          b.minZ > Math.max(eye.z,p.z)+.13 || b.maxZ < Math.min(eye.z,p.z)-.13) continue;
+      for (let i = 1; i <= clear; i++) {
+        const t = i/count;
+        if (buildingContact(b,p.x+dx*t,p.y+.39+dy*t,p.z+dz*t,body,null)) {
+          clear = i-1;
+          break;
+        }
+      }
+    }
+    let reach = count ? clear/count : 1;
+    const human = this.entities.person.position;
+    const hx = human.x-p.x, hz = human.z-p.z;
+    const t = (hx*dx+hz*dz)/Math.max(.01,len*len);
+    if (!this.dog.passenger.exiting && t > .05 && t < reach+.1 && p.y+.39+t*dy < human.y+1.77 && (hx-t*dx)**2+(hz-t*dz)**2 < .35**2) {
+      reach = Math.min(reach,t-.42/len);
+    }
+    return Math.max(.106,reach);
+  }
+
   solidAt(x, y, z) {
     for (const k of this.nearColliders(x, z, 0.5)) {
-      if (isStadium(k) || k.stand || k.stepOn || k.thin || k.knock || k.parked || k.onHit) continue;
-      if (y > (k.minY ?? -Infinity) && y < roofHeightAt(k, x, z) && k.maxY - (k.minY ?? 0) >= 2.2) return true;
+      if (isBuildingSolid(k) && y > (k.minY ?? -Infinity) && y < roofHeightAt(k, x, z)) return true;
     }
     return false;
+  }
+
+  // Once per physics step for the fallen player. Keep only walls within a limb's reach
+  // of the pelvis. The ground solver already handles the floor or roof under them.
+  ragdollWalls(x, z) {
+    const walls = this._ragWalls ??= [];
+    walls.length = 0;
+    const reach = 1.8;
+    for (const c of this.nearColliders(x, z, reach)) {
+      if (x + reach < c.minX || x - reach > c.maxX || z + reach < c.minZ || z - reach > c.maxZ) continue;
+      if (isBuildingSolid(c) && !c.deck && !this._personStanding?.has(c)) walls.push(c);
+    }
+    return walls.length ? walls : null;
+  }
+
+  ragdollContact(wall, x, y, z, radius, pelvis) {
+    const body = this._ragJoint ??= { bottom: 0, top: 0 };
+    // The pelvis is where the player stands up, so leave room for their walking body.
+    body.radius = body.extX = body.extZ = pelvis ? WALK_RADIUS : radius;
+    const hit = this._buildingContact ??= { nx: 0, nz: 0, depth: 0 };
+    return buildingContact(wall, x, y, z, body, hit) ? hit : null;
   }
 
   // A hard crash (a change of speed over TUMBLE_DV) hands the car to a rigid-body simulation (car-tumble.js) until it's
@@ -4578,6 +5310,7 @@ class ThirdPersonControllerManager {
   startTumble(c, nx, nz, dv, hx, hz) {
     const T = c.tumble = createTumble(c.kind || this.carLook?.kind, { x: c.position.x, y: c.position.y, z: c.position.z, yaw: c.heading,
       pitch: c.groundPitch || 0, roll: c.groundRoll || 0, vx: Math.sin(c.heading) * c.speed + (c.vx || 0), vz: Math.cos(c.heading) * c.speed + (c.vz || 0), w: c.angularVel || 0 });
+    T.paving = !c.airborne && Math.abs(c.position.y - groundHeight(c.position.x, c.position.z)) < .035;
     if (dv) {
       const tip = kickTumble(T, nx, nz, dv, hx, hz);
       log(`[crash] ${Math.round(dv * 2.237)} mph of change: the car tips at ${tip.toFixed(1)} rad/s`);
@@ -4708,7 +5441,7 @@ class ThirdPersonControllerManager {
     if (c.tumble) { this.tumbleStep(c, dt); return; }
     if (c.airborne) {
       c.vy -= 9.8 * dt;
-      c.position.y = prevY + c.vy * dt;
+      c.position.y = prevY + c.vy * dt + (c.bmx ? 4.9 * dt * dt : 0);
       c.flightTime = (c.flightTime || 0) + dt;
       // nose follows the way it's going, a little behind
       c.airPitch += (Math.atan2(c.vy, Math.max(6, hv)) * Math.sign(c.speed || 1) - c.airPitch) * Math.min(1, dt * 2.5);
@@ -4717,7 +5450,14 @@ class ThirdPersonControllerManager {
         c.position.y = ground;
         c.airborne = false;
         c.vy = 0;
-        if (impact > 2) {
+        if (c.bmx && impact <= 8) {
+          // The rider catches a normal landing with bent knees. Keep
+          // the roll-out and give the tyres a single soft thump.
+          if (impact > 1.4) {
+            c.thumps = (c.thumps || 0) + 1;
+            rumble(0, .13, .18, .09);
+          }
+        } else if (impact > 2) {
           c.heaveVel = (c.heaveVel || 0) - Math.min(4, impact * 0.35);
           c.pitchVel = (c.pitchVel || 0) + Math.min(3, impact * 0.18);
           // a hard landing scrubs speed
@@ -4765,7 +5505,7 @@ class ThirdPersonControllerManager {
     if (dt <= 0) return;
     const b = this.entities.cyclist;
     // the brakes as the road lets them work: longer stops in the rain and longer still in snow (road-feel.js)
-    const road = roadCondition();
+    const road = roadCondition(b.position);
     const BICYCLE = this._bikeDrive ??= { ...BICYCLE_DRIVE };
     BICYCLE.brake = BICYCLE_DRIVE.brake * road.brake;
     BICYCLE.acceleration = BICYCLE_DRIVE.acceleration * (1 - 0.5 * (1 - road.pull));
@@ -4882,7 +5622,7 @@ class ThirdPersonControllerManager {
     b.leanAngle += (targetLean - b.leanAngle) * Math.min(1, dt * 3.5);
     b.leanPivot.rotation.z = b.leanAngle;
 
-    const wheelDelta = (b.speed / 0.35) * dt;
+    const wheelDelta = (b.speed / CYCLE_RADIUS) * dt;
     b.frontWheel.rotation.x += wheelDelta;
     b.rearWheel.rotation.x += wheelDelta;
 
@@ -5314,7 +6054,9 @@ class ThirdPersonControllerManager {
       k.twist = -yaw * 0.6;
       // the lower blade's middle (in the kayak's frame), and how much of the blade is under the water line
       const down = dy > 0 ? -1 : 1;
-      const bx = c.x + down * dx * 1.02, by = c.y + down * dy * 1.02, bz = c.z + down * dz * 1.02;
+      // Keep the original 58 cm lever height for thrust and drag. The visual
+      // shaft sits just above this to clear the cockpit rim on a hard pull.
+      const bx = c.x + down * dx * 1.02, by = .58 + down * dy * 1.02, bz = c.z + down * dz * 1.02;
       wet = Math.max(0, Math.min(1, (0.02 - by) / 0.16 + 0.5));
       const bladeX = k.position.x + bx * ch + bz * sh, bladeZ = k.position.z - bx * sh + bz * ch;
       if (entry(k.stroke) !== before) {

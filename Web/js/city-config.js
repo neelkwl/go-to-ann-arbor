@@ -1,8 +1,12 @@
 import { ROUNDABOUTS } from './roundabout-data.js';
 import { historicDistrictAt, neighborhoodAt } from './districts.js';
 import { GEO } from './city-geodata.js';
+import { fitBakerLot } from './baker-commons.js';
+import { ACCESS_LANES } from './airport-district-data.js';
 import { CHAMPION_TREES } from './champion-trees.js';
 import { GOLF_HOLES } from './golf-holes.js';
+import { DOG_PARKS } from './dog-park-sites.js';
+import { SLED_HILLS } from './sled-run.js';
 import { GOLF_COURSES } from './golf-courses.js';
 import { B2B_NAME, onB2B } from './b2b-route.js';
 import { B2B_PLACES } from './b2b-data.js';
@@ -239,6 +243,11 @@ function getTownBoundsAtZ() {
 const WATER_POLYGONS = GEO.water.map((rings) => rings.map(toPts));
 // Surface parking lots (drawn as asphalt on the lawns)
 const PARKING_LOTS = GEO.parking.map((rings) => rings.map(toPts));
+const baker = PARKING_LOTS.find(([ring]) => pointInPoly(ring, -10, 425));
+if (baker) fitBakerLot(baker[0]);
+// Access lanes share the lots' pavement. Keep them free of parking
+// stripes, parked cars, trailers and piles from the snowplows.
+export const PARKING_PAVING = PARKING_LOTS.concat(ACCESS_LANES.map(rings => rings.map(toPts)));
 
 // No piers or suspension bridges in Ann Arbor
 const WATERFRONT_PIERS = [];
@@ -406,7 +415,6 @@ const LANDMARKS = [
   ['market', 'Ann Arbor Farmers Market', 'Farmers Market', 'Ann Arbor Farmers Market'],
   ['library', 'Ann Arbor District Library', 'Library', 'Ann Arbor District Library'],
   ['towerplaza', 'Tower Plaza', 'Tower Plaza', 'Tower Plaza'],
-  ['arb', 'Nichols Arboretum', 'The Arb', 'Nichols Arboretum'],
   ['gallup', 'Gallup Park', 'Gallup Park', 'Gallup Park'],
   ['westpark', 'West Park', 'West Park', 'West Park'],
   ['fuller', 'Fuller Park', 'Fuller Park', 'Fuller Park'],
@@ -455,6 +463,76 @@ for (const { name, holes } of [{ name: 'Huron Hills Golf Course', holes: GOLF_HO
   GOLF_TEES[id] = { x: x - (x1 - x) / d * 4, z: z - (z1 - z) / d * 4, heading: Math.atan2(x1 - x, z1 - z), lookUp: 0, foot: true };
 }
 
+// The hikes (the Teleport menu's Hikes, the map's trail signs): each nature area's main trailhead, where its path leaves
+// the road or the lot, and the first stretch of that path into the woods ([x, z, ...]: the mountain bike trails',
+// data/mtb-trails.json, or the parks' paths, GEO.trails). You arrive on foot `at` metres in, facing along it, and a
+// trail buggy waits a little further on (special-vehicles.js).
+const alongPath = (path, d) => {
+  for (let i = 2; i < path.length; i += 2) {
+    const dx = path[i] - path[i - 2], dz = path[i + 1] - path[i - 1], l = Math.hypot(dx, dz) || 1;
+    if (d <= l || i + 2 >= path.length) {
+      const t = Math.min(d, l) / l;
+      return { x: path[i - 2] + dx * t, z: path[i - 1] + dz * t, tx: dx / l, tz: dz / l };
+    }
+    d -= l;
+  }
+  return { x: path[0], z: path[1], tx: 0, tz: 1 };
+};
+const HIKES = [
+  // North from the Geddes gate, past the trail fork onto the main gravel walk.
+  { id: 'arb', name: 'Nichols Arboretum', short: 'The Arb', at: 19,
+    path: [1943, 432.4, 1946.2, 430.1, 1948.2, 420.1, 1950, 386, 1946.9, 362.4, 1947.1, 353.1] },
+  // the lot on Newport Rd, the path east into the woods
+  { id: 'birdhills', name: 'Bird Hills Nature Area', short: 'Bird Hills', at: 8, path: [-1412.9, -2224.5, -1397.4, -2229.2, -1370.7, -2234.2] },
+  // On the oxbow beyond the west footbridge at Barton Dam, facing down the riverside trail.
+  { id: 'barton', name: 'Barton Nature Area', short: 'Barton', at: 17,
+    path: [-558.3, -3063.3, -562.1, -3062.5, -567.6, -3065.9, -571.3, -3064.9, -578.1, -3059.3, -609, -3037.6, -625.7, -3033.1] },
+  // the mountain bike loop's start off Dhu Varren Rd
+  { id: 'olson', name: 'Olson Park', short: 'Olson Park', at: 12,
+    path: [1312.6, -4096.2, 1308, -4097.4, 1292.4, -4099.5, 1281.6, -4108.3, 1279.8, -4116.1, 1286.1, -4130.6, 1286.2, -4144.3, 1280.4, -4154.5] },
+  // the trail in from W Liberty St
+  { id: 'eberwhite', name: 'Eberwhite Woods', short: 'Eberwhite Woods', at: 18,
+    path: [-1608.4, 420.9, -1626.4, 435.1, -1636.8, 442.8, -1653.3, 455.4, -1672.6, 471.7, -1687.2, 488.7] },
+  // the trail in from S Seventh St by W Stadium Blvd, south through the woods
+  { id: 'pioneerwoods', name: 'Pioneer Woods', short: 'Pioneer Woods', at: 14,
+    path: [-816.2, 1758.1, -823.1, 1758.9, -827.9, 1769.6, -832.8, 1784.1, -831.1, 1799.1, -833.7, 1813.3, -841.7, 1827.3, -859.6, 1848.7] }
+].map((h) => {
+  const p = alongPath(h.path, h.at);
+  return { ...h, x: p.x, z: p.z, heading: Math.atan2(p.tx, p.tz) };
+});
+const DOG_ARRIVALS = {};
+for (const { id, name, short, x, z, aim } of DOG_PARKS) {
+  LANDMARKS.push({ id, name, short, x, z, art: 'dogpark', district: districtLabel(districtAt(x, z)) });
+  DOG_ARRIVALS[id] = { x, z, heading: aim, lookUp: 0, foot: true };
+}
+const HIKE_ARRIVALS = {};
+for (const h of HIKES) {
+  LANDMARKS.push({ id: h.id, name: h.name, short: h.short, x: h.x, z: h.z, art: 'hike', district: districtLabel(districtAt(h.x, h.z)) });
+  HIKE_ARRIVALS[h.id] = { x: h.x, z: h.z, heading: h.heading, lookUp: 0, foot: true };
+}
+
+// Near a midnight weather refresh, update the shared list in place so
+// the radar, landmark labels and the map agree with the Teleport menu.
+export function setSledHills(open) {
+  for (const hill of SLED_HILLS) {
+    const { id, name, x, z, heading } = hill;
+    const index = LANDMARKS.findIndex(l => l.id === id);
+    if (open && index < 0) {
+      LANDMARKS.push({ id, name, short: name, x, z, art: 'sled', district: districtLabel(districtAt(x, z)) });
+      TELEPORT_LOCATIONS[id] = { x, z, heading, lookUp: 0, foot: true, hill };
+    } else if (!open && index >= 0) {
+      LANDMARKS.splice(index, 1);
+      delete TELEPORT_LOCATIONS[id];
+    }
+  }
+}
+
+// A dog already on foot can visit other runs and trails. Only a human
+// tees off or disembarks from a vehicle at a walking destination.
+export function footArrivalMode(mode, key) {
+  return mode === 'dog' && !key.startsWith('golf-') ? 'dog' : 'person';
+}
+
 // Authored arrivals: [x, z] where you land, the heading facing the landmark (heading 0 faces south, +z), and how far
 // the camera looks up (each checked by eye for a clear view of its model)
 const view = (x, z, tx, tz, lookUp = 0) => ({ x, z, heading: Math.atan2(tx - x, tz - z), lookUp });
@@ -465,7 +543,6 @@ const TELEPORT_LOCATIONS = {
   burton: view(866, -2, 799, 22, 4), // Burton Tower from the east, looking up at the clock
   theater: view(541, 40, 523, 20, 2.5), // the Michigan Theater's marquee from across Liberty
   kerrytown: view(208, -586, 175, -556, 1), // Kerrytown's brick market halls
-  arb: view(2100, -100, 2250, -220, 0), // the Arb's woods
   gallup: view(3989, 321, 3955, 313, 0), // Gallup Park's canoe livery, on the bank by its docks and pedal boats (gallup-livery.js)
   hill: view(736, 8, 770, 36, 1), // Hill Auditorium's columns
   union: view(648, 470, 597, 494, 3), // the Michigan Union's front on State St
@@ -501,7 +578,9 @@ const TELEPORT_LOCATIONS = {
   atomic: view(-101, -281, -134, -280, 1), // Atomic Object's brick front across Ashley
   bandshell: { ...view(-737, -528, -737, -490, 1), foot: true }, // on West Park's lawn, facing the band shell
   airport: view(130, 6052, 130, 6075, 0), // Ann Arbor Municipal's apron by the FBO, facing the parked helicopters (airport.js)
-  ...GOLF_TEES // each golf course's first tee, on foot
+  ...GOLF_TEES, // each golf course's first tee, on foot
+  ...DOG_ARRIVALS,
+  ...HIKE_ARRIVALS // each hike's trailhead, on foot, facing along the trail
 };
 
 // The city's building names (Bldg_Name, GEO.places): each named building's centre and half its size, in 100 m cells
@@ -553,7 +632,7 @@ function getLocationLabel(x, z, prefer = null) {
   return `${near} · ${B2B_NAME}`;
 }
 function placeLabel(x, z, prefer = null) {
-  const chosen = prefer && LANDMARKS.find((l) => l.id === prefer && !l.art);
+  const chosen = prefer && LANDMARKS.find((l) => l.id === prefer && (!l.art || l.art === 'hike' || l.art === 'dogpark'));
   if (chosen && Math.hypot(x - chosen.x, z - chosen.z) < 200) {
     const near = nearestRoads(x, z, 120);
     return `${chosen.name}${near.length ? ` · ${near[0].road.name}` : ''}`;
@@ -563,12 +642,13 @@ function placeLabel(x, z, prefer = null) {
   let art = null, artD = Infinity;
   for (const l of LANDMARKS) {
     if (!l.art) continue;
-    const d = Math.hypot(x - l.x, z - l.z), reach = l.art === 'tree' || l.art === 'golf' ? 40 : 22;
+    const d = Math.hypot(x - l.x, z - l.z), reach = l.art === 'hike' ? 60 : l.art === 'tree' || l.art === 'golf' ? 40 : 22;
     if (d < reach && d - reach < artD) { art = l; artD = d - reach; }
   }
   if (art) {
     const near = nearestRoads(x, z, 120);
-    return `${art.short}${near.length ? ` · ${near[0].road.name}` : ''}`;
+    // (a hike by its whole name: Bird Hills Nature Area)
+    return `${art.art === 'hike' ? art.name : art.short}${near.length ? ` · ${near[0].road.name}` : ''}`;
   }
   // the nearest landmark within 90 m, not the first listed: Burton Tower, Hill Auditorium and the League stand closer
   // together than that
@@ -720,6 +800,8 @@ export {
   LANDMARKS,
   LANDMARK_SITES,
   TELEPORT_LOCATIONS,
+  HIKES,
+  alongPath,
   TOWN_BOUNDS,
   inTown,
   CITY_LIMITS,

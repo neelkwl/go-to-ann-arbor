@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu';
+import { BAKER_BANK } from './baker-commons.js';
 import {
   float,
   vec2,
@@ -42,15 +43,17 @@ import {
   SUSPENSION_BRIDGES,
   CUT_Z,
   WATER_POLYGONS,
-  PARKING_LOTS
+  PARKING_LOTS,
+  PARKING_PAVING
 } from './city-config.js';
 import {
   createRoadSurfaceMaterial,
   createSidewalkMaterial,
+  createDrivewayMaterials,
   createCurbMaterial,
   createWaterMaterial,
   createParkLawnMaterial,
-  cityUniforms,
+  cityUniforms, treeWind,
   createParkPavingMaterial,
   createIronFenceMaterial,
   createParkLampGlobeMaterial,
@@ -62,15 +65,25 @@ import {
 } from './tsl-materials.js';
 import { createRoadPaintChunkBuilder } from './road-paint.js';
 import { GEO } from './city-geodata.js';
-import { woodsTrees, squareYards, yardSquares, yardsVersion } from './yards.js';
+import { TRAILS } from './hiking-trails.js';
+import { woodsTrees, curbCuts, squareYards, yardSquares, yardsVersion } from './yards.js';
+import { AIRPORT_TREES } from './airport-district-data.js';
 import { tagLot, createStripeMaterial } from './parking-stripes.js';
 import { buildPlaygrounds } from './playgrounds.js';
 import { buildGolf, buildTrails } from './golf.js';
 import { buildRiver } from './river.js';
-import { riverDepth, drawOver, streamFromSquares, riverGaps } from './terrain.js';
+import { riverDepth, riverbedHeight, waterLevel, footbridgeTop, drawOver, streamFromSquares, riverGaps } from './terrain.js';
 import { LIFT } from './ground-lifts.js';
+import { CURB_DEPTH, flareWidth } from './driveway-cuts.js';
+import { landings, WALK_Y } from './transit-shelter.js';
+import { DIAG_M, buildDiagM } from './diag-m.js';
+import { MALL_LAWNS, MALL_BRICK, STADIUM_GATES, DIAG_BRICK, EAST_WALK, stadiumApproach } from './campus-grounds.js';
 import { nearFootballField } from './football-fields.js';
-import { cascadeGaps } from './cascades.js';
+import { nearLiveryDeck } from './gallup-docks.js';
+import { onB2B } from './b2b-route.js';
+import { TIER } from './device-tier.js';
+import { nextTask } from './next-task.js';
+import { ARGO, plantCascadeBanks, cascadeBanks, cascadeGaps } from './cascades.js';
 
 // Live construction data consumed by the building and street-detail builders after buildCityGrid().
 let bigParkClearings;
@@ -238,6 +251,116 @@ function batchStaticGroupMeshes(rootGroup, excludeMaterials = null) {
   }
 }
 
+// Index the survey by the middle of each opening. Work along the actual
+// block edges so a ramp never projects into the traffic lane. A cut crossing
+// a bend can contribute to both segments. Merge neighbouring entrances.
+function drivewayOpenings(cuts) {
+  const cells = new Map(), size = 32;
+  let reach = 0;
+  for (let i = 0; i < cuts.length; i += 5) {
+    const key = Math.floor(cuts[i] / size) * 100000 + Math.floor(cuts[i + 1] / size);
+    if (!cells.has(key)) cells.set(key, []);
+    cells.get(key).push(i);
+    reach = Math.max(reach, cuts[i + 4] / 2);
+  }
+  return (p, q, nx, nz, len) => {
+    const tx = (q.x - p.x) / len, tz = (q.z - p.z) / len;
+    const x0 = Math.floor((Math.min(p.x, q.x) - reach) / size);
+    const x1 = Math.floor((Math.max(p.x, q.x) + reach) / size);
+    const z0 = Math.floor((Math.min(p.z, q.z) - reach) / size);
+    const z1 = Math.floor((Math.max(p.z, q.z) + reach) / size);
+    const runs = [];
+    for (let x = x0; x <= x1; x++) for (let z = z0; z <= z1; z++) {
+      const ids = cells.get(x * 100000 + z);
+      if (!ids) continue;
+      for (const i of ids) {
+        if (cuts[i + 2] * nx + cuts[i + 3] * nz > -0.97) continue;
+        const dx = cuts[i] - p.x, dz = cuts[i + 1] - p.z;
+        if (Math.abs(dx * nx + dz * nz) > 0.16) continue;
+        const mid = dx * tx + dz * tz, half = cuts[i + 4] / 2;
+        // Snap to corners before rounding world positions to float32.
+        const lo = mid - half < 0.01 ? 0 : mid - half;
+        const hi = mid + half > len - 0.01 ? len : mid + half;
+        if (hi - lo > 0.5) runs.push({ lo, hi });
+      }
+    }
+    if (!runs.length) return null;
+    runs.sort((a, b) => a.lo - b.lo);
+    const merged = [];
+    for (const run of runs) {
+      const last = merged[merged.length - 1];
+      if (last && run.lo < last.hi + 0.15) last.hi = Math.max(last.hi, run.hi);
+      else merged.push(run);
+    }
+    return merged;
+  };
+}
+
+// Use the longest boundary as the direction of travel. Rectangular pieces
+// get whole panels across and along them, even when the street runs at an
+// angle. A winding footpath still gets the grain, but no wheel tracks.
+function setDriveFrame(geo, ring, area, asphalt) {
+  let best = 0, dx = 1, dz = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const x = ring[i].x - ring[j].x, z = ring[i].z - ring[j].z;
+    const d = x * x + z * z;
+    if (d > best) { dx = x; dz = z; best = d; }
+  }
+  const len = Math.hypot(dx, dz);
+  dx /= len; dz /= len;
+  let left = Infinity, right = -Infinity, start = Infinity, end = -Infinity;
+  for (const p of ring) {
+    const u = p.x * dz - p.z * dx, v = p.x * dx + p.z * dz;
+    left = Math.min(left, u); right = Math.max(right, u);
+    start = Math.min(start, v); end = Math.max(end, v);
+  }
+  const width = right - left, length = end - start;
+  const straight = area > 0.92 * width * length && width < 8 && length > 0.5;
+  const spacing = width < 2 ? 1.52 : 2.7;
+  const scale = straight ? 2.7 * Math.max(1, Math.round(length / spacing)) / length : 1;
+  geo.deleteAttribute('uv');
+  if (asphalt && !straight) return blacktopEdges(geo, ring.length);
+  // Negative spans still get whole pours but no tracks on a square pad.
+  const span = straight ? (length > width * 1.32 ? width : -width) : 0;
+  const pos = geo.attributes.position, drive = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    drive[3 * i] = x * dz - z * dx - (left + right) / 2;
+    drive[3 * i + 1] = (x * dx + z * dz - start) * scale;
+    drive[3 * i + 2] = span;
+  }
+  return geo.setAttribute('drive', new THREE.BufferAttribute(drive, 3));
+}
+
+// On branched blacktop there's no regular grid to follow. Carry the
+// distance to the two possible outside edges of each triangle instead.
+// An edge between non-neighbouring vertices is an internal diagonal.
+function blacktopEdges(geo, n) {
+  const indices = geo.index.array, p = geo.attributes.position;
+  const drive = new Float32Array(indices.length * 3);
+  for (let i = 0; i < indices.length; i += 3) {
+    for (let j = 0; j < 3; j++) {
+      const start = 3 * (i + j);
+      drive[start] = drive[start + 1] = 1;
+    }
+    if (n !== p.count || n < 4) continue; // skip lots with islands
+    let side = 0;
+    for (let j = 0; j < 3 && side < 2; j++) {
+      const u = i + j, v = i + (j + 1) % 3, w = i + (j + 2) % 3;
+      const a = indices[u], b = indices[v], c = indices[w];
+      const gap = Math.abs(a - b);
+      if (gap !== 1 && gap !== n - 1) continue;
+      const x = p.getX(a), z = p.getZ(a), dx = p.getX(b) - x, dz = p.getZ(b) - z;
+      const length = Math.hypot(dx, dz);
+      if (length < 0.1) continue;
+      drive[3 * u + side] = drive[3 * v + side] = 0;
+      drive[3 * w + side] = Math.abs(dx * (p.getZ(c) - z) - dz * (p.getX(c) - x)) / length;
+      side++;
+    }
+  }
+  return geo.toNonIndexed().setAttribute('drive', new THREE.BufferAttribute(drive, 3));
+}
+
 /**
  * Helper to convert an array of world {x, z} polygon vertices into a horizontal THREE.Shape
  * in (x, -z) space so that rotating by rotateX(-Math.PI / 2) maps (x, -z, 0) -> (x, 0, z)
@@ -383,10 +506,6 @@ function offsetConvexPolygon(pts, d) {
 }
 
 /**
- * Tags every vertex of a mesh using the shared park paving material with its paving style (uv.x, see
- * createParkPavingMaterial: 0 hex asphalt pavers, 1 light granite plaza pavers, 2 bluestone slabs).
- */
-/**
  * A simple polygon ([{x, z}], either winding, convex or not) offset inward by d with mitred corners (miters clamped
  * to 3d); null if it collapses
  */
@@ -461,9 +580,10 @@ function offsetPolygon(pts, d) {
   return out;
 }
 
-function setPavingStyle(geo, style) {
+// UV carries the finish and the direction of its courses (see createParkPavingMaterial).
+function setPavingStyle(geo, style, angle = 0) {
   const uvAttr = geo.attributes.uv;
-  for (let i = 0; i < uvAttr.count; i++) uvAttr.setXY(i, style, 0);
+  for (let i = 0; i < uvAttr.count; i++) uvAttr.setXY(i, style, angle);
   uvAttr.needsUpdate = true;
   return geo;
 }
@@ -1509,10 +1629,70 @@ function buildWaterfrontPiers(group) {
   B.build(group, new Set([BL, PA]));
 }
 
+// Gallup's two banks beside the B2B, the livery and the facing islands. The block
+// lawns stop short of the cut waterline, exposing the asphalt underneath.
+// Follow the actual water rings, including the long edge by the fishing dock.
+function gallupBanks(plant) {
+  const grid = new Set(), step = 2, stride = 10000;
+  const clumps = [[], []], lift = LIFT.curb - 0.025;
+  let seed = 747;
+  const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const dockDistance = (x, z) => Math.hypot(x - 3901, z - 508);
+  const reeds = (cx, cz) => {
+    // Leave the deck and both approaches clear at the fishing dock.
+    if (dockDistance(cx, cz) < 10 || nearLiveryDeck(cx, cz, 3) || rand() > 0.12) return;
+    const radius = 1.3 + rand() * 2.2;
+    for (let i = 0; i < 36; i++) {
+      const a = rand() * Math.PI * 2, d = rand() * radius;
+      const x = cx + Math.cos(a) * d, z = cz + Math.sin(a) * d;
+      const y = riverbedHeight(x, z) + lift, rise = y - waterLevel(x, z);
+      if (rise < -0.08 || rise > 1.05 || onB2B(x, z, 0.95) || nearLiveryDeck(x, z, 1.9)) continue;
+      const tall = rise < 0.64 && rand() < 0.36;
+      clumps[tall ? 1 : 0].push({ x, y, z, r: (0.58 + rand() * 0.68) * (1 - 0.42 * d / radius) });
+    }
+  };
+  for (const rings of WATER_POLYGONS) for (const ring of rings) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const a = ring[j], b = ring[i];
+      if (Math.max(a.x, b.x) < 3590 || Math.min(a.x, b.x) > 4150 ||
+          Math.max(a.z, b.z) < 240 || Math.min(a.z, b.z) > 620) continue;
+      const n = Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / step);
+      for (let k = 0; k < n; k++) {
+        const x = a.x + (b.x - a.x) * k / n, z = a.z + (b.z - a.z) * k / n;
+        if (x < 3590 || x > 4150 || z < 240 || z > 620) continue;
+        const u = Math.floor(x / step), v = Math.floor(z / step);
+        for (let p = u - 2; p <= u + 2; p++) for (let q = v - 2; q <= v + 2; q++) grid.add(p * stride + q);
+        if (plant) reeds(x, z);
+      }
+    }
+  }
+  // A single layer below the walks, lawn and parking lots. Use the same
+  // pool-height mask and shore colours as Argo, fading to grass uphill.
+  const pos = [], coords = [];
+  const vertex = (x, z) => {
+    // The fishing deck meets the bank nearly flush. Keep its planks clear.
+    const height = THREE.MathUtils.lerp(0.012, lift, THREE.MathUtils.smoothstep(dockDistance(x, z), 6, 9));
+    pos.push(x, height, z);
+    const level = waterLevel(x, z) ?? riverbedHeight(x, z);
+    coords.push(level, 1 - THREE.MathUtils.smoothstep(riverbedHeight(x, z) - level, 0.52, 1.48));
+  };
+  for (const key of grid) {
+    const x = Math.floor(key / stride) * step, z = (key % stride) * step;
+    vertex(x, z); vertex(x, z + step); vertex(x + step, z);
+    vertex(x + step, z); vertex(x, z + step); vertex(x + step, z + step);
+  }
+  const ground = new THREE.BufferGeometry();
+  ground.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  ground.setAttribute('uv', new THREE.Float32BufferAttribute(coords, 2));
+  ground.setAttribute('rootShade', new THREE.BufferAttribute(new Float32Array(pos.length / 3), 1));
+  ground.computeVertexNormals();
+  return { ground, clumps };
+}
+
 // `yards`: the whole city's lawns, driveways and curb cuts (yards.js allYards), or none to stream them square by square
 // (a change to how the yards are sorted into their looks raises YARDS_LOOK, so the tiles a play saved are made again)
-const YARDS_LOOK = 2; // 2: big paved yards and lots round their islands and buildings are blacktop
-function buildCityGrid(scene, yards = null) {
+const YARDS_LOOK = 8; // 8: separate brick courts and service asphalt from the streamed yard layers
+async function buildCityGrid(scene, yards = null) {
   streetGroundSurfaces = [];
   const group = new THREE.Group();
   group.name = 'CityGrid';
@@ -1610,6 +1790,23 @@ function buildCityGrid(scene, yards = null) {
   // Ann Arbor: a park's or a golf course's slab (an odd-shaped lawn block) is only its sidewalk ring (and a little under the lawn's edge), so on a hill the
   // concrete, draped on the ground apart from the lawn, can't show through it
   const bankLawn = []; // the lawn's edge along the river, where the ring has no sidewalk
+  // The map splits large parks at the ponds. Each cut has an exact
+  // reverse in the adjoining lawn. Paving both sides produced a wide
+  // concrete stripe across the woods, even hundreds of metres from a
+  // street. The actual paths are drawn independently by buildTrails.
+  const sharedLawn = new WeakSet(), vertical = new Map();
+  for (const b of BLOCKS) {
+    if (!b.lawn || b.rect || b.area <= 400) continue;
+    for (let i = 0; i < b.poly.length; i++) {
+      const p = b.poly[i], q = b.poly[(i + 1) % b.poly.length];
+      if (p.x !== q.x || p.z === q.z) continue;
+      const pair = vertical.get([p.x, q.z, p.z].join());
+      if (pair && pair.block !== b) {
+        sharedLawn.add(p);
+        sharedLawn.add(pair.p);
+      } else vertical.set([p.x, p.z, q.z].join(), { block: b, p });
+    }
+  }
   // an edge (p to q, inward normal n) with the river a few metres outside it
   const facesWater = (p, q, nx, nz) => {
     for (const t of [0.2, 0.5, 0.8]) {
@@ -1654,7 +1851,7 @@ function buildCityGrid(scene, yards = null) {
     };
     // a flat convex piece of the top (a strip's rectangle, a corner's triangle), cut to the block: the block's outline
     // clipped by each of the piece's sides, so whatever of it lies past the curb is left out
-    const top = (pts) => {
+    const top = (pts, lawn = false) => {
       let a2 = 0;
       for (let k = 0; k < pts.length; k++) { const u = pts[k], v = pts[(k + 1) % pts.length]; a2 += u.x * v.z - v.x * u.z; }
       if (Math.abs(a2) < 1e-6) return;
@@ -1672,7 +1869,8 @@ function buildCityGrid(scene, yards = null) {
       for (const [a, b2, c] of tris) {
         const A = cut[a], B = cut[b2], C = cut[c], mx = (A.x + B.x + C.x) / 3, mz = (A.z + B.z + C.z) / 3;
         if (cut.length > 4 && ![A, B, C].every((v) => inside(v.x + (mx - v.x) * 0.02, v.z + (mz - v.z) * 0.02)) || !inside(mx, mz)) continue;
-        face([A.x, y1, A.z], [B.x, y1, B.z], [C.x, y1, C.z], 0, 1, 0);
+        if (lawn) bankLawn.push(A.x, LIFT.bank, A.z, B.x, LIFT.bank, B.z, C.x, LIFT.bank, C.z);
+        else face([A.x, y1, A.z], [B.x, y1, B.z], [C.x, y1, C.z], 0, 1, 0);
       }
     };
     for (let i = 0; i < n; i++) {
@@ -1680,6 +1878,12 @@ function buildCityGrid(scene, yards = null) {
       if (!N) continue;
       const nx = N.x, nz = N.z;
       const pi = inner ? inner[i] : { x: p.x + nx * W, z: p.z + nz * W }, qi = inner ? inner[j] : { x: q.x + nx * W, z: q.z + nz * W };
+      if (sharedLawn.has(b.poly[i])) {
+        // Run to the common boundary, clipped to the lot even at a
+        // sharp corner with a street. Do not leave a gap for a curb.
+        top([b.poly[i], b.poly[j], qi, pi], true);
+        continue;
+      }
       // Lamp: none along a freeway either: the lawn slopes down to its shoulder, from the slab's height to the road's
       // over the curb's width (the curb left out there too: below)
       if (facesFreeway(p, q, nx, nz)) {
@@ -1706,7 +1910,7 @@ function buildCityGrid(scene, yards = null) {
         // already overlap there)
         const M = normals[j], r = ring[(j + 1) % n];
         const outward = (r.x - q.x) * nx + (r.z - q.z) * nz > 0;
-        if (M && !(outward && M.x * nx + M.z * nz < 0) && !facesWater(q, r, M.x, M.z) && !facesFreeway(q, r, M.x, M.z)) top([q, qi, { x: q.x + M.x * W, z: q.z + M.z * W }]);
+        if (M && !sharedLawn.has(b.poly[j]) && !(outward && M.x * nx + M.z * nz < 0) && !facesWater(q, r, M.x, M.z) && !facesFreeway(q, r, M.x, M.z)) top([q, qi, { x: q.x + M.x * W, z: q.z + M.z * W }]);
       }
       // the slab's face above the curb
       const a0 = [p.x, y0, p.z], b0 = [q.x, y0, q.z], A = [p.x, y1, p.z], B = [q.x, y1, q.z];
@@ -1742,36 +1946,73 @@ function buildCityGrid(scene, yards = null) {
     }
     return false;
   };
-  // Lamp: a block's curb as its faces and top, edge by edge, leaving out the edges along a freeway; null for a block
-  // with none along one (extruded whole, as before)
-  const curbAlong = (b) => {
+  const openings = drivewayOpenings(yards ? yards.cuts : curbCuts());
+  // Normally the whole curb is extruded at once. Build the individual
+  // faces where it breaks for a freeway or dips in front of driveways.
+  const curbAlong = (b, inner) => {
     const P = b.poly, n = P.length;
     let area = 0;
     for (let i = 0; i < n; i++) { const p = P[i], q = P[(i + 1) % n]; area += p.x * q.z - q.x * p.z; }
     const sgn = area > 0 ? 1 : -1;
+    const gates = [], reaches = [];
     const keep = P.map((p, i) => {
       const q = P[(i + 1) % n], L = Math.hypot(q.x - p.x, q.z - p.z);
       if (L < 0.01) return true;
-      return !facesFreeway(p, q, -(q.z - p.z) / L * sgn, (q.x - p.x) / L * sgn);
+      const nx = -(q.z - p.z) / L * sgn, nz = (q.x - p.x) / L * sgn;
+      if (sharedLawn.has(p) || facesFreeway(p, q, nx, nz)) return false;
+      const spans = openings(p, q, nx, nz, L);
+      if (spans) {
+        gates[i] = spans;
+        if (spans[spans.length - 1].hi === L) reaches[(i + 1) % n] = true;
+      }
+      return true;
     });
-    if (keep.every(Boolean)) return null;
+    if (!gates.length && keep.every(Boolean)) return null;
     const pos = [];
-    const y1 = LIFT.curb, IN = 0.25;
+    const y1 = LIFT.curb, IN = CURB_DEPTH;
     for (let i = 0; i < n; i++) {
       if (!keep[i]) continue;
       const p = P[i], q = P[(i + 1) % n], L = Math.hypot(q.x - p.x, q.z - p.z);
       if (L < 0.01) continue;
       const nx = -(q.z - p.z) / L * sgn, nz = (q.x - p.x) / L * sgn; // inward
-      // the face out over the street (facing out), then the top strip in to under the slab
-      const a0 = [p.x, 0, p.z], b0 = [q.x, 0, q.z], A = [p.x, y1, p.z], B = [q.x, y1, q.z];
-      const Ai = [p.x + nx * IN, y1, p.z + nz * IN], Bi = [q.x + nx * IN, y1, q.z + nz * IN];
       const tri = (u, v, w, fx, fy, fz) => {
         const ux = v[0] - u[0], uy = v[1] - u[1], uz = v[2] - u[2], vx = w[0] - u[0], vy = w[1] - u[1], vz = w[2] - u[2];
         if ((uy * vz - uz * vy) * fx + (uz * vx - ux * vz) * fy + (ux * vy - uy * vx) * fz >= 0) pos.push(...u, ...v, ...w);
         else pos.push(...u, ...w, ...v);
       };
-      tri(a0, b0, B, -nx, 0, -nz); tri(a0, B, A, -nx, 0, -nz);
-      tri(A, B, Bi, 0, 1, 0); tri(A, Bi, Ai, 0, 1, 0);
+      // Use the sidewalk's mitres at corners. Each opening folds the
+      // granite down to the asphalt, tapering back up at the two ends.
+      const at = (d, h, back = 0) => [p.x + (q.x - p.x) * d / L + nx * back, h, p.z + (q.z - p.z) * d / L + nz * back];
+      const inset = (j, d) => inner && gates.length ? [inner[j].x, y1, inner[j].z] : at(d, y1, IN);
+      const solid = (a, b, A, B) => {
+        const a0 = [a[0], 0, a[2]], b0 = [b[0], 0, b[2]];
+        tri(a0, b0, b, -nx, 0, -nz); tri(a0, b, a, -nx, 0, -nz);
+        tri(a, b, B, 0, 1, 0); tri(a, B, A, 0, 1, 0);
+      };
+      let start = 0, a = at(0, y1), A = inset(i, 0);
+      if (gates[i]) for (const { lo, hi } of gates[i]) {
+        const flare = flareWidth(hi - lo);
+        const b = at(lo, y1), B = lo === 0 ? A : at(lo, y1, IN);
+        if (lo > start) solid(a, b, A, B);
+        // At a bend inside a driveway, the two segments share a low
+        // point. Only the ends of the whole opening turn back up.
+        const joinLeft = lo === 0 && reaches[i];
+        const joinRight = hi === L && gates[(i + 1) % n]?.[0].lo === 0;
+        const left = at(joinLeft ? lo : lo + flare, 0), right = at(joinRight ? hi : hi - flare, 0);
+        a = at(hi, y1);
+        A = hi === L ? inset((i + 1) % n, L) : at(hi, y1, IN);
+        if (!joinLeft) {
+          tri(at(lo, 0), b, left, -nx, 0, -nz);
+          tri(b, B, left, 0, 1, 0);
+        }
+        if (!joinRight) {
+          tri(at(hi, 0), right, a, -nx, 0, -nz);
+          tri(a, A, right, 0, 1, 0);
+        }
+        tri(B, left, right, 0, 1, 0); tri(B, right, A, 0, 1, 0);
+        start = hi;
+      }
+      if (start < L) solid(a, at(L, y1), A, inset((i + 1) % n, L));
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -1791,10 +2032,10 @@ function buildCityGrid(scene, yards = null) {
       // (Lamp: and a small lawn by a freeway too, a sliver between a ramp and its carriageway: no curb or sidewalk
       // along the freeway, the lawn running to the shoulder)
       const byFreeway = b.lawn && b.area <= 400 && touchesFreeway(b);
-      const curbFaces = b.lawn && (b.area > 400 || byFreeway) ? curbAlong(b) : null;
+      const inner = offsetPolygonInward(b.poly, 0.25);
+      const curbFaces = b.lawn && (b.area > 400 || byFreeway) ? curbAlong(b, inner) : null;
       if (curbFaces) curbGeos.push(curbFaces);
       else curbGeos.push(withoutBottom(createExtrudedPolygonMesh(b.poly, 0.0, LIFT.curb, curbMat).geometry));
-      const inner = offsetPolygonInward(b.poly, 0.25);
       // Lamp: a big block with no lawn out past downtown and the campus (a strip mall, an office park, a plant) is its
       // sidewalk round the edge and its parking lot's blacktop inside, not one slab of sidewalk concrete
       const bx = (b.minX + b.maxX) / 2, bz = (b.minZ + b.maxZ) / 2;
@@ -1839,6 +2080,13 @@ function buildCityGrid(scene, yards = null) {
     for (const g of flat) for (const k of Object.keys(g.attributes)) if (!common.includes(k)) g.deleteAttribute(k);
     for (let i = 0; i < flat.length; i += 20000) {
       const m = new THREE.Mesh(mergeGeometries(flat.slice(i, i + 20000), false), mat);
+      // On the detailed tiers the shader rolls the exposed edge
+      // and darkens the foot of the curb, even on a sloping street.
+      if (geos === curbGeos && mat !== curbMat) {
+        const p = m.geometry.attributes.position, height = new Float32Array(p.count);
+        for (let j = 0; j < p.count; j++) height[j] = p.getY(j) / LIFT.curb;
+        m.geometry.setAttribute('curbRise', new THREE.BufferAttribute(height, 1));
+      }
       m.receiveShadow = true;
       m.castShadow = cast;
       m.renderOrder = order;
@@ -1852,7 +2100,13 @@ function buildCityGrid(scene, yards = null) {
     for (const g of flat) for (const k of Object.keys(g.attributes)) if (!common.includes(k)) g.deleteAttribute(k);
     return mergeGeometries(flat, false);
   };
-  mergeInto(curbGeos, curbMat, false, 1); // (after the slabs and lawns, before the road deck: renderOrder above)
+  const shapedCurb = TIER.name === 'full' || TIER.name === 'light' ? createCurbMaterial(true) : curbMat;
+  mergeInto(curbGeos, shapedCurb, false, 1); // (after the slabs and lawns, before the road deck: renderOrder above)
+  // From the sidewalk out to the curb at busy bus stops with grass
+  // verges. These stay useful even where only the flag fits.
+  for (const { walk } of landings) {
+    if (walk.length) slabGeos.push(withoutBottom(createExtrudedPolygonMesh(walk, .12, WALK_Y - .12, sidewalkMat).geometry));
+  }
   mergeInto(slabGeos, sidewalkMat);
   // the lots' blacktop, weathered gray as the streets' (tsl-materials.js createRoadSurfaceMaterial's light end)
   mergeInto(blockLotGeos, new THREE.MeshStandardNodeMaterial({ color: 0x67676a, roughness: 0.93 }));
@@ -1962,17 +2216,11 @@ function buildCityGrid(scene, yards = null) {
   // Lamp: just over the sidewalk's slab (SW_TOP) at its edge; cut along the same triangles, the two can't cross
   const LAWN_Y = LIFT.lawn;
   const hashDrive = (x, z) => { const v = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453; return v - Math.floor(v); };
-  const drivewayConcreteMat = new THREE.MeshStandardNodeMaterial({ color: 0xa29e96, roughness: 0.93 });
-  // a home's blacktop: a weathered mid gray, so it reads as a driveway beside the lawn rather than a hole in it
-  const drivewayBlacktopMat = new THREE.MeshStandardNodeMaterial({ color: 0x5c5d60, roughness: 0.95 });
-  // drawn in front of the lawn under them wherever the two meet, so the two don't flicker far off (drawOver, terrain.js)
-  for (const m of [drivewayConcreteMat, drivewayBlacktopMat]) drawOver(m);
-  // Lamp: the yards' paving and lawns (GEO's lawns and driveways, from build-annarbor.py, now read from their own files:
-  // yards.js), each kind's pieces in a list: the lawns, the concrete, the blacktop, the plazas' pavers and the curb
-  // cuts' ramps. Built for the whole city at once, or square by square as the player comes near when it streams.
-  // the curb cuts' ramps, down from the sidewalk to the street across the curb: over the slab, the drive and the street's
-  // own paving where they meet them, the more so the flatter they're seen, so neither flickers through (drawOver, terrain.js)
-  const cutMat = drawOver(new THREE.MeshStandardNodeMaterial({ color: 0xa29e96, roughness: 0.93, side: THREE.DoubleSide }));
+  const { concrete: drivewayConcreteMat, asphalt: drivewayBlacktopMat, cut: cutMat } = createDrivewayMaterials();
+  // Keep the scored pour above the small filler at the curb, both over grass.
+  drawOver(drivewayConcreteMat);
+  drawOver(drivewayBlacktopMat);
+  drawOver(cutMat, LIFT.over - 0.005);
   let plazaMat = null;
   const plazaLook = () => {
     if (!plazaMat) { plazaMat = createParkPavingMaterial(); drawOver(plazaMat); }
@@ -2014,40 +2262,55 @@ function buildCityGrid(scene, yards = null) {
       // 3,000 m² is a lot round its buildings and islands, as the strip malls' and plants' are)
       const mx0 = lx / r[0].length, mz0 = lz / r[0].length;
       const campus = (mx0 > -600 && mx0 < 1800 && mz0 > -700 && mz0 < 1100) || (mx0 > 2300 && mx0 < 4300 && mz0 > -2900 && mz0 < -1300);
-      const lot = r.length > 1 && !byBigHouse && (net / edge >= 4.5 && Math.abs(area) / 2 > 800 || !campus && Math.abs(area) / 2 > 3000);
+      // The broad walks around the block M pass the parking-lot width test.
+      // Identify that plaza from the inlay, keeping nearby lots on blacktop.
+      const diag = campus && r.length > 1 && pointInPolygonXZ(r[0], DIAG_M.x, DIAG_M.z)
+        && !r.some((ring, i) => i && pointInPolygonXZ(ring, DIAG_M.x, DIAG_M.z));
+      const lot = r.length > 1 && !diag && !byBigHouse && (net / edge >= 4.5 && Math.abs(area) / 2 > 800 || !campus && Math.abs(area) / 2 > 3000);
       const big = Math.abs(area) / 2 > 120, web = r.length > 1 && !lot, wide = net / edge >= 7;
       // (a solid paved yard over 800 m² is a parking lot, blacktop as Ann Arbor's lots nearly all are)
       const asphalt = big ? (wide || lot || Math.abs(area) / 2 > 800) && !web || (!web && hashDrive(r[0][0].x, r[0][0].z) < 0.25)
         : !apron && hashDrive(r[0][0].x, r[0][0].z) < 0.25;
-      const dg = flatGeo(r, LAWN_Y + 0.008);
-      // Lamp: a vast web of walks (the plazas around Michigan Stadium, its gates and concourses) in one flat pale gray
-      // read as a blank slab: it's laid in granite pavers, jointed and weathered, like the city's plazas
+      const dg = flatGeo(r, LIFT.paving);
+      if (diag) {
+        out.concrete.push(setDriveFrame(dg, r[0], net / 2, false));
+        continue;
+      }
+      if (web && byBigHouse && Math.abs(area) > 10000 && stadiumApproach(r, pointInPolygonXZ)) {
+        out.plaza.push(setPavingStyle(dg, 6)); // stadium service drive
+        continue;
+      }
       // Lamp: but the paving round a high school's football field and track is its asphalt apron, not granite pavers
       let mx = 0, mz = 0;
       for (const p of r[0]) { mx += p.x; mz += p.z; }
       const stadium = web && nearFootballField(mx / r[0].length, mz / r[0].length);
-      if (web && !stadium && Math.abs(area) / 2 > 5000) { out.plaza.push(setPavingStyle(dg, 1)); continue; }
-      if (stadium) { out.blacktop.push(dg); continue; }
-      (asphalt ? out.blacktop : out.concrete).push(dg);
+      // (a piece cut from a bigger paving where the street ran through it keeps the whole piece's look: yards.js)
+      if (rings.look === 4 || rings.look === 5) {
+        out.plaza.push(setPavingStyle(dg, rings.look === 5 ? 2 : 1));
+        continue;
+      }
+      if (rings.look === 2 || rings.look === 3) {
+        (rings.look === 2 ? out.blacktop : out.concrete).push(setDriveFrame(dg, r[0], net / 2, rings.look === 2));
+        continue;
+      }
+      if (web && !stadium && Math.abs(area) / 2 > 5000) {
+        out.plaza.push(setPavingStyle(dg, 1));
+        continue;
+      }
+      const tar = asphalt || stadium;
+      (tar ? out.blacktop : out.concrete).push(setDriveFrame(dg, r[0], net / 2, tar));
     }
-    // Curb cuts: where a driveway meets the street, a concrete ramp flaring down over the curb to the gutter
-    // (x, z where its middle meets the curb, the way to the street, its width)
-    const C = cuts, pos = new Float32Array((C.length / 5) * 15 * 9);
+    // Bridge the last few centimetres of tree lawn behind the granite.
+    // The curb itself slopes down at the mouth (curbAlong above).
+    const C = cuts, pos = new Float32Array((C.length / 5) * 2 * 9);
     let o = 0;
     const put = (...v) => { pos.set(v, o); o += v.length; };
     for (let i = 0; i < C.length; i += 5) {
-      const x = C[i], z = C[i + 1], ux = C[i + 2], uz = C[i + 3], w = C[i + 4];
-      const tx = -uz, tz = ux;
-      // a: along the curb, n: out into the street (the curb's face at n = 0). The driveway's concrete runs from the
-      // lawn's height 0.6 m in down to the curb's top and stops there, its front flush with the curb's face
-      const P = (a, n, y) => [x + tx * a + ux * n, y, z + tz * a + uz * n];
-      const h = w / 2;
-      const T0 = P(-h, -0.6, LAWN_Y + 0.01), T1 = P(h, -0.6, LAWN_Y + 0.01), M0 = P(-h, 0.01, 0.19), M1 = P(h, 0.01, 0.19);
-      const F0 = P(-h, -0.6, 0), F1 = P(h, -0.6, 0), G0 = P(-h, 0.01, 0), G1 = P(h, 0.01, 0);
-      put(...T0, ...M0, ...M1, ...T0, ...M1, ...T1); // the top, down to the curb
-      put(...M0, ...G0, ...G1, ...M0, ...G1, ...M1); // the front, lined up with the curb's face
-      put(...T0, ...F0, ...G0, ...T0, ...G0, ...M0); // the sides
-      put(...T1, ...G1, ...F1, ...T1, ...M1, ...G1);
+      const x = C[i], z = C[i + 1], ux = C[i + 2], uz = C[i + 3], h = C[i + 4] / 2;
+      const P = (a, n, y) => [x - uz * a + ux * n, y, z + ux * a + uz * n];
+      const T0 = P(-h, -0.65, LAWN_Y + 0.004), T1 = P(h, -0.65, LAWN_Y + 0.004);
+      const M0 = P(-h, -0.24, LAWN_Y + 0.002), M1 = P(h, -0.24, LAWN_Y + 0.002);
+      put(...T0, ...M1, ...M0, ...T0, ...T1, ...M1);
     }
     if (o) {
       const g = new THREE.BufferGeometry();
@@ -2057,7 +2320,21 @@ function buildCityGrid(scene, yards = null) {
     }
     return out;
   };
-  // the lawn down the river's banks (river.js), drawn whole
+  // These two reaches use the waterline shader.
+  const W = woodsTrees();
+  const bank = cascadeBanks(LIFT.lawn + 0.01, waterLevel, riverbedHeight, WATER_POLYGONS, W);
+  const shore = createParkLawnMaterial(false, null, true);
+  // Allow for interpolation across the drops. Leave the deeper riverbed visible.
+  shore.maskNode = positionWorld.y.greaterThan(uv().x.sub(0.30));
+  const plant = TIER.name === 'full' || TIER.name === 'light', gallup = gallupBanks(plant);
+  mergeInto([bank.ground, gallup.ground], shore);
+  if (plant) {
+    plantCascadeBanks(group, { waterLevel, riverbedHeight, bank,
+      onTrail: (x, z, margin) => onB2B(x, z, margin) || Number.isFinite(footbridgeTop(x, z)),
+      otherBanks: [['Gallup', gallup.clumps]],
+      lift: LIFT.lawn, dormant: cityUniforms.uLawnDormant, wind: treeWind });
+  }
+  // The lawn down the rest of the river's banks, drawn whole.
   if (bankLawn.length) {
     // (Lamp: each triangle turned to face up, whichever way its block's outline runs: along a freeway some were laid
     // face down, unseen, and the town's road deck showed through as a grey strip like a sidewalk)
@@ -2072,7 +2349,24 @@ function buildCityGrid(scene, yards = null) {
     g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(bankLawn.length / 3 * 2), 2));
     mergeInto([g], cpLawnMat);
   }
-  if (railLawns.length) mergeInto(railLawns.map((r) => flatGeo([r], LAWN_Y)), cpLawnMat);
+  // Static block details are shared by streamed and whole-city builds.
+  buildDiagM(group, offsetPolygon);
+  const grass = railLawns.map((r) => flatGeo([r], LAWN_Y));
+  for (const flat of MALL_LAWNS) grass.push(flatGeo([toRing(flat)], LAWN_Y));
+  mergeInto(grass, cpLawnMat);
+  const campusPavers = [];
+  const pave = (rings, style, angle = -.026) => campusPavers.push(setPavingStyle(flatGeo(rings, LIFT.paving + .009), style, angle));
+  for (const rings of MALL_BRICK) pave(rings.map(toRing), 4);
+  pave([toRing(DIAG_BRICK)], 3);
+  pave([toRing(EAST_WALK)], 4);
+  for (const { outline, angle } of STADIUM_GATES) {
+    const border = offsetConvexPolygon(outline, -.46), field = offsetConvexPolygon(outline, -.82);
+    pave([outline, border], 1); // light stone perimeter
+    pave([border, field], 5, angle);
+    pave([field], 4, angle);
+  }
+  mergeInto(campusPavers, plazaLook());
+  mergeInto([flatGeo([BAKER_BANK.map(([x, z]) => ({ x, z }))], LIFT.paving + .009)], cpLawnMat);
   const yardLooks = { lawn: cpLawnMat, concrete: drivewayConcreteMat, blacktop: drivewayBlacktopMat, cuts: cutMat };
   const yardLayers = [];
   if (yards) {
@@ -2108,17 +2402,17 @@ function buildCityGrid(scene, yards = null) {
   }
   const lotGeos = [];
   const stripeGeos = [];
+  for (const rings of PARKING_PAVING) lotGeos.push(flatGeo(rings, LAWN_Y + 0.004));
   for (const rings of PARKING_LOTS) {
-    lotGeos.push(flatGeo(rings, LAWN_Y + 0.004));
     stripeGeos.push(tagLot(flatGeo(rings, LAWN_Y + 0.014), rings[0]));
   }
   mergeInto(lotGeos, roadMat);
   // Their painted stalls (parking-stripes.js)
   if (stripeGeos.length) mergeInto(stripeGeos, createStripeMaterial());
+  await nextTask();
   // The river sunk into its banks, with its bridges (river.js)
   const bridgeColliders = buildRiver(group, [...WATER_POLYGONS, ...cascadeGaps(), ...riverGaps()].map((rings) => flatGeo(rings, 0)), waterMat);
   // Woods (kind 0: oaks & maples, close together), park and cemetery trees (1) and yard trees (2)
-  const W = woodsTrees();
   for (let i = 0; i < W.length; i += 3) {
     const x = W[i], z = W[i + 1], kind = W[i + 2];
     const r = prand(x, z, 2);
@@ -2127,14 +2421,28 @@ function buildCityGrid(scene, yards = null) {
     const species = kind === 0 ? (r < 0.45 ? 3 : r < 0.85 ? 4 : 2)
       : kind === 1 ? (r < 0.3 ? 3 : r < 0.55 ? 4 : r < 0.65 ? 0 : r < 0.72 ? 1 : r < 0.86 ? 6 : 2)
         : (r < 0.35 ? 3 : r < 0.55 ? 5 : r < 0.7 ? 6 : r < 0.82 ? 4 : r < 0.88 ? 1 : 2);
-    treeSites.push({ x, y: LAWN_Y, z, scale: (kind === 0 ? 1.35 : 1.15) + prand(x, z, 3) * 0.5, species, likeStreet: true, wild: kind !== 2 });
+    const site = { x, y: LAWN_Y, z, scale: (kind === 0 ? 1.35 : 1.15) + prand(x, z, 3) * 0.5, species, likeStreet: true, wild: kind !== 2, woods: kind === 0 };
+    // The trees on the northeast apron at Michigan Stadium. In the
+    // Washtenaw 2016 3DEP returns the crowns peak 14.7 and 15.9 m above
+    // local ground. Use them here in place of the generic park height.
+    if (kind === 1 && z > 1399 && z < 1404) {
+      if (Math.abs(x - 30.9) < .2 && Math.abs(z - 1402.6) < .2) site.height = 14.7;
+      if (Math.abs(x - 36.7) < .2 && Math.abs(z - 1400.8) < .2) site.height = 15.9;
+    }
+    treeSites.push(site);
+  }
+
+  // Canopy samples around Airport Blvd, outside the city's tree survey.
+  for (const [x, z, height] of AIRPORT_TREES) {
+    const r = prand(x, z, 2);
+    treeSites.push({ x, y: LAWN_Y, z, height, species: r < .45 ? 3 : r < .73 ? 4 : r < .9 ? 2 : 6, likeStreet: true });
   }
 
   // Park playgrounds (playgrounds.js, GEO.playgrounds)
   const playgrounds = buildPlaygrounds(group, GEO.playgrounds, flatGeo, toRing, LAWN_Y + 0.01);
   // Golf courses' fairways, greens, tees, bunkers, cart paths and pins (golf.js, GEO.golf)
   buildGolf(group, GEO.golf, flatGeo, toRing, LAWN_Y + 0.006);
-  buildTrails(group, GEO.trails, LAWN_Y + 0.03);
+  buildTrails(group, TRAILS, LAWN_Y);
 
   // Instanced plaza & park furniture: NYC Parks slatted benches (seat facing +z) & cast-iron lampposts with globes
   if (benchMatrices.length) {
@@ -2215,7 +2523,7 @@ function buildCityGrid(scene, yards = null) {
   // roadway, handed over with the footprints)
   const sidewalks = roadSidewalks;
   // Player colliders of the South Street Viaduct's columns, ramps and portal, and the playgrounds' swing sets
-  const colliders = [...((fdrViaduct && fdrViaduct.colliders) || []), ...(playgrounds.colliders || []), ...(bridgeColliders || [])];
+  const colliders = [...((fdrViaduct && fdrViaduct.colliders) || []), ...(playgrounds.colliders || []), ...(bridgeColliders || []), ...ARGO.barriers()];
   // Lamp: what the other parts read from this module, handed back with the grid, so a kept grid gives them back when
   // the module runs again in place (restoreCityGrid) instead of leaving them empty (the parks' and woods' trees)
   const shared = { bigParkClearings, parkTreeSites, parkLampSites, parkLampMeshes, pavedPlazaRects, sidewalkBlocks, fdrViaduct,

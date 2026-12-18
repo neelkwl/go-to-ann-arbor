@@ -1,10 +1,10 @@
 import * as THREE from 'three/webgpu';
-import { TIER } from './device-tier.js';
+import { TIER, uploadOnce } from './device-tier.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { log, save, load } from '../lamp-game.js';
 import { groundHeight, drapeGeometry, drawOver } from './terrain.js';
 import { AIRPORT } from './airport-data.js';
-import { color as tslColor, smoothstep } from 'three/tsl';
+import { materialColor, smoothstep, uniform } from 'three/tsl';
 import { treeWind, cityUniforms } from './tsl-materials.js';
 import {
   buildHelicopterBodyGeometry, buildHelicopterMainRotorGeometry, buildHelicopterTailRotorGeometry, createLoftedHelicopterMaterial
@@ -768,7 +768,7 @@ function createAirport(group) {
     const c = document.createElement('canvas');
     c.width = w; c.height = hgt;
     draw(c.getContext('2d'));
-    const t = new THREE.CanvasTexture(c);
+    const t = uploadOnce(new THREE.CanvasTexture(c));
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = 8;
@@ -801,7 +801,7 @@ function createAirport(group) {
     x2.fillStyle = '#1f3f7a'; x2.fillRect(0, 0, 1024, 128);
     x2.fillStyle = '#ffffff'; x2.font = 'bold 72px Helvetica, Arial, sans-serif'; x2.textAlign = 'center'; x2.textBaseline = 'middle';
     x2.fillText('ANN ARBOR AIRPORT', 512, 68);
-    const tex = new THREE.CanvasTexture(c);
+    const tex = uploadOnce(new THREE.CanvasTexture(c));
     tex.colorSpace = THREE.SRGBColorSpace;
     const sign = new THREE.Mesh(new THREE.PlaneGeometry(6.4, 0.8), new THREE.MeshStandardNodeMaterial({ map: tex, roughness: 0.5 }));
     sign.name = 'AirportSign';
@@ -1164,7 +1164,7 @@ function createAirport(group) {
     if (!geos.length) return;
     const m = new THREE.MeshStandardNodeMaterial({ color, roughness: 0.3 });
     // lit from dusk to dawn, as the field's lights are: dark lenses by day (the city's glow, lighting.js)
-    m.emissiveNode = tslColor(color).mul(strength).mul(smoothstep(0.5, 1.1, cityUniforms.uInteriorGlow));
+    m.emissiveNode = materialColor.rgb.mul(uniform(strength)).mul(smoothstep(0.5, 1.1, cityUniforms.uInteriorGlow));
     const geo = merged(geos);
     if (!geo) return;
     const mesh = new THREE.Mesh(geo, m);
@@ -1215,7 +1215,7 @@ function createAirport(group) {
     c2.strokeStyle = '#ffffff'; c2.lineWidth = 5; c2.strokeRect(8, 8, 240, 80);
     c2.fillStyle = '#ffffff'; c2.font = 'bold 64px Helvetica, Arial, sans-serif'; c2.textAlign = 'center'; c2.textBaseline = 'middle';
     c2.fillText('6-24', 128, 52);
-    const tex = new THREE.CanvasTexture(canvas);
+    const tex = uploadOnce(new THREE.CanvasTexture(canvas));
     tex.colorSpace = THREE.SRGBColorSpace;
     const faces = [], frames = [];
     const [ax, az] = rw.a, [bx, bz] = rw.b, len = Math.hypot(bx - ax, bz - az), dx = (bx - ax) / len, dz = (bz - az) / len;
@@ -1272,11 +1272,9 @@ function createAirport(group) {
   // aren't drawn (`far`, set here)
   // Lamp: on the Xbox the whole field isn't drawn from over a kilometre beyond its edge (device-tier.js), but for
   // airstairs and ground trucks the player left standing somewhere else
-  // `cam2`: the second player's camera in split screen, whose half shows the field when they're near it
-  function update(dt, cam, cam2 = null) {
+  function update(dt, cam) {
     if (socks.length) blowSocks();
-    const offOf = (c) => Math.hypot(c.x - AIRFIELD_CENTRE.x, c.z - AIRFIELD_CENTRE.z);
-    const off = cam ? Math.min(offOf(cam), cam2 ? offOf(cam2) : Infinity) : 0;
+    const off = cam ? Math.hypot(cam.x - AIRFIELD_CENTRE.x, cam.z - AIRFIELD_CENTRE.z) : 0;
     const away = off > 1800;
     if (TIER.landmarkReach && (off > TIER.landmarkReach + 900) !== gone) {
       gone = !gone;
@@ -1291,7 +1289,7 @@ function createAirport(group) {
       showFleet();
     }
     // the airstairs are drawn near the field, and from anywhere near one the player left standing somewhere else
-    const near = (v) => [cam, cam2].some((c) => c && Math.hypot(c.x - v.x, c.z - v.z) < 1800);
+    const near = (v) => cam && Math.hypot(cam.x - v.x, cam.z - v.z) < 1800;
     const stairsShown = !far || stairs.some((s, i) => !s.blocked && i !== held && near(s));
     if (stairMeshes[0] && stairMeshes[0].visible !== stairsShown) for (const m of stairMeshes) m.visible = stairsShown;
     // (and each ground truck the same way, on its own)

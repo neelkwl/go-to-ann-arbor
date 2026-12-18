@@ -1,6 +1,9 @@
 import * as THREE from 'three/webgpu';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { addBuildingDetails } from './building-details.js';
+import { airHandler, roofFittings } from './roof-fittings.js';
+import { shopAwning } from './shop-awning.js';
+import { corniceGeometry, facadeTrim } from './facade-trim.js';
 import {
   Fn,
   vec2,
@@ -26,6 +29,7 @@ import {
   avenueX
 } from './city-config.js';
 import {
+  cityUniforms,
   createPreWarBuildingMaterial,
   createCurtainWallMaterial,
   createBillboardMaterial,
@@ -33,6 +37,7 @@ import {
 } from './tsl-materials.js';
 import { GEO } from './city-geodata.js';
 import { REAL_BUILDINGS } from './building-geodata.js';
+import { AIRPORT_BLOCKS } from './airport-district-data.js';
 
 // Lamp: the University's old collegiate core, 600 m round the Diag (State St to Washtenaw, the Law Quad to the Union
 // and Angell), where its own buildings are red-brown collegiate brick and limestone. Its other buildings (North
@@ -41,8 +46,10 @@ import { REAL_BUILDINGS } from './building-geodata.js';
 // only where its photo says: one at random put a blue glass front on a block service building on Hill St)
 const collegiateCore = (x, z) => Math.hypot(x - 848, z - 317) < 600;
 import { createBuildingFootprints } from './building-footprints.js';
-import { beginShopBays, shopBayStats, setShopOutlines, setShopAwnings } from './shop-types.js';
+import { beginShopBays, shopBayStats, shopCrest, setShopOutlines, setShopAwnings, stripFronts, shopCanopies, hasShopRow } from './shop-types.js';
+import { buildShopCanopies } from './shop-canopies.js';
 import { buildHouses, streamHouses, shopLook } from './houses.js';
+import { registerHouseSigns } from './house-signs.js';
 import { TIER } from './device-tier.js';
 import { groundStreamCenter } from './terrain.js';
 import { buildChurches, churchPlan, churchLayout } from './churches.js';
@@ -61,6 +68,24 @@ const LAWN_Y = LIFT.lawn;
 import { LIFT } from './ground-lifts.js';
 
 // Surveyed footprints define buildings and collisions; architectural details stream around the player.
+
+// The airport and the retail/industrial blocks opposite it extend
+// beyond the city survey. Use its usual facade, roof and collision
+// pipeline without changing indices in the city's LiDAR roof file.
+function airportBuildings() {
+  return AIRPORT_BLOCKS.map(([, height, kind, ring]) => {
+    const outer = [];
+    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (let i = 0; i < ring.length; i += 2) {
+      const x = ring[i], z = ring[i + 1];
+      outer.push({ x, z });
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+      minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+    }
+    return { height, kind, year: 0, polygons: [{ outer, holes: [] }],
+      minX, maxX, minZ, maxZ, cx: (minX + maxX) / 2, cz: (minZ + maxZ) / 2 };
+  });
+}
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -167,7 +192,7 @@ class Quadtree {
   }
 }
 
-function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasStations = null) {
+async function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasStations = null, openRoofs = []) {
   const group = new THREE.Group();
   group.name = 'CityBlocks';
   const colliders = [];
@@ -184,6 +209,7 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
   const facades = [
     // 0: Pre-War Limestone & Buff Brick (5th Ave / Madison Ave / Upper East Side style)
     [createPreWarBuildingMaterial, {
+      bond: [.71, .31, .006, .5],
       stoneColor: 0xd8cdb8,
       trimColor: 0x9e937f,
       windowGlassColor: 0x1a2836,
@@ -268,11 +294,13 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     }],
     // 9: Campus & civic limestone: pale stone with darker sills (Rackham, the Federal Building, City Hall's older neighbours)
     [createPreWarBuildingMaterial, {
+      bond: [.92, .42, .006, .5],
       stoneColor: 0xcfc6b0, trimColor: 0x8f8670, windowGlassColor: 0x18242e,
       windowWidth: 2.3, floorHeight: 4.4, litProbability: 0.5, warmth: 0.7, seed: 101.6
     }],
     // 10: Civic brick: the city's and schools' tan-orange brick with concrete bands
     [createPreWarBuildingMaterial, {
+      bond: [.31, .1, .006, .5],
       stoneColor: 0xb27a52, trimColor: 0xbdb7a8, windowGlassColor: 0x16222c,
       windowWidth: 3.0, floorHeight: 3.8, litProbability: 0.48, warmth: 0.75, seed: 117.3
     }],
@@ -293,12 +321,14 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     }],
     // 14: Gray metal and fibre-cement panel with wide windows: the 2000s-20s towers downtown and by campus
     [createPreWarBuildingMaterial, {
+      bond: [1.18, .66, .013, 0],
       stoneColor: 0x6a6e71, trimColor: 0x9ca2a6, windowGlassColor: 0x1a2630,
       windowWidth: 3.4, floorHeight: 3.3, windowRatioX: 0.62, litProbability: 0.6, warmth: 0.7, seed: 177.7
     }],
     // 15: The shopping centres' and big boxes' pale split-face block and painted panel: blank walls, their glass at the
     // shopfronts and none above (Maple Village, Arborland, Westgate, the Plymouth and Packard strips)
     [createPreWarBuildingMaterial, {
+      bond: [.404, .203, .006, .5],
       stoneColor: 0xcfc8b8, trimColor: 0x8a8478, windowGlassColor: 0x1a2630,
       windowWidth: 4.0, floorHeight: 5.0, windowRatioX: 0.0, windowRatioY: 0.0, litProbability: 0.3, warmth: 0.75, seed: 191.3
     }],
@@ -310,7 +340,7 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     }]
   );
   const materials = facades.map(([create, opts]) => create({ ...opts, footprintLocal: true }));
-  const storeys = facades.map(([, opts]) => opts.floorHeight);
+  const roofDetail = TIER.name === 'full' || TIER.name === 'light';
 
   const broadwayBillboards = [];
 
@@ -344,12 +374,20 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
   // (a landmark on the survey's own outline names the block it replaces, and its colliders keep off the rest)
   // (`replaces` is one block, or a list where one collider stands for several, as the stadium's wall)
   const replaced = new Set(landmarkColliders.flatMap((c) => c.replaces ?? []));
+  // Park roofs are open to walkers. Their supports have their own
+  // colliders in street-details, with no wall across the entrances.
+  for (const roof of openRoofs) replaced.add(roof);
   // (and one it runs into, as the parking structure down Graffiti Alley, gives the block cut back to its own face; a
   // block that's replaced is left out before it's reshaped)
   const reshaped = new Map(landmarkColliders.filter((c) => c.reshapes).map((c) => [c.reshapes.from, c.reshapes.to]));
   // (only the few landmark colliders without keepsSurvey clear the blocks under them: tested alone, not all thousands)
   const clearers = landmarkColliders.filter((c) => !c.keepsSurvey);
-  const surveyedBuildings = REAL_BUILDINGS.filter((b) => !replaced.has(b)
+  // (outlines the survey has that aren't buildings to draw, by a point inside each: the ramp down to the underground
+  // Library Lane garage on S Fifth Ave's east curb, which stood at the curb as a small brick building with a door)
+  const NOT_BUILDINGS = [[196.75, 107.75]];
+  const notBuilding = (b) => NOT_BUILDINGS.some(([x, z]) => x > b.minX && x < b.maxX && z > b.minZ && z < b.maxZ
+    && b.polygons.some((p) => polygonContains({ outer: p.outer, holes: [] }, x, z)));
+  const surveyedBuildings = REAL_BUILDINGS.concat(airportBuildings()).filter((b) => !replaced.has(b) && !notBuilding(b)
     && !GRANDSTANDS.some(([x, z]) => b.polygons.some((p) => polygonContains({ outer: p.outer, holes: [] }, x, z)))).map((b) => reshaped.get(b) || b).filter((b) => !LANDMARK_RESERVE.some((h) =>
     b.polygons.some((p) => polygonContains({ outer: p.outer, holes: [] }, h.x, h.z)))
     && !clearers.some((c) => b.minX < c.maxX && b.maxX > c.minX && b.minZ < c.maxZ && b.maxZ > c.minZ
@@ -372,7 +410,7 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     }
   }
   for (const b of surveyedBuildings) addReserve({
-    x0: b.minX, x1: b.maxX, z0: b.minZ, z1: b.maxZ, height: b.height + 0.22, polygons: b.polygons
+    x0: b.minX, x1: b.maxX, z0: b.minZ, z1: b.maxZ, height: b.height + 0.22, polygons: b.polygons, site: b
   });
   function nearbyReserves(b, padding = 0) {
     const minX = b.minX - padding, maxX = b.maxX + padding;
@@ -479,7 +517,12 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     // turned to business, a dentist's or an insurance office: drawn as one, not as a little downtown block)
     const convertedHouse = ![1, 5].includes(b.kind || 1) && polyArea >= 60 && polyArea < 250 && b.height < 10
       && !inCore(b.cx, b.cz) && [LAND_USE.SINGLE_FAMILY, LAND_USE.TWO_FAMILY, LAND_USE.APARTMENTS].includes(landUseAt(b.cx, b.cz));
-    if (((b.kind || 1) === 1 && b.height < 14 && polyArea < 900) || gardenApts || smallShed || convertedHouse) {
+    // A named sandwich shop or ice cream stand can be smaller than
+    // a two-car garage. Keep its shop windows and its public door.
+    const kiosk = b.kind === 2 && (smallShed || convertedHouse) && hasShopRow(b, 1);
+    const mixed = gardenApts && polyArea > 300 && hasShopRow(b, 2);
+    const house = (b.kind || 1) === 1 && b.height < 14 && polyArea < 900;
+    if (!kiosk && !mixed && (house || gardenApts || smallShed || convertedHouse)) {
       const ground = maxGround + LAWN_Y;
       b.ground = ground;
       b.minGround = minGround;
@@ -528,15 +571,16 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     // Lamp: a big low shop building out past downtown and the campus is a shopping centre's or a big box's, not a
     // downtown block: one tall storey of pale block with its glass at the shopfronts (15)
     if ((kind === 2 || use === LAND_USE.SHOPS) && polyArea > 1500 && b.height < 17 && !inCore(b.cx, b.cz)) mat = 15;
+    if (mixed) mat = 10;
     // Lamp: the building's first-floor doors and windows sit above the uphill grade (`maxGround`), while its foundation
     // base extends below `minGround` so hillside walls never sink doors underground or float in mid-air
-    const ground = maxGround + 0.08;
-    b.ground = ground;
-    b.minGround = minGround;
     // Lamp: storefronts (tsl-materials.js) where the survey or the city says shops: a shop building, or a shop or
     // mixed-use parcel, not the University's own or a house-style one
     const storefronts = b.height >= 6 && kind !== 5 && (mat < 5 || mat > 7)
       && (kind === 2 || use === LAND_USE.SHOPS || use === LAND_USE.MIXED_USE);
+    const ground = (storefronts || mat === 15 ? shopCrest(b, maxGround, groundHeight) : maxGround) + .08;
+    b.ground = ground;
+    b.minGround = minGround;
     // Lamp: a shop building's facade, display windows and shopfront color as its street photo shows them
     // (data/building-looks.json): red brick, buff brick and stone, painted (kept), glass and metal. The facade is any
     // photographed building's, shops or not (E Huron's glass and metal by Fifth was tan brick), the
@@ -553,11 +597,22 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
       mat = builtIn < 1990 ? 10 : tone < 0.7 ? 16 : 14;
     }
     const record = { ...b, tone, ground, minGround, storefronts, shopLook: storefronts ? look : 0 };
+    // Lamp: a shopping centre's, a big box's or a strip mall's shops face its parking lot (shop-types.js stripFronts):
+    // a row of shopfronts under a canopy along that side, one bay a shop, its sign over it. A shopping centre's or big
+    // box's block (15) is blank on its other sides, where it has no sign. (Out past downtown, Kerrytown and the campus,
+    // as build-annarbor.py has it: their blocks front the street and back onto the lots)
+    if ((kind === 2 || use === LAND_USE.SHOPS) && kind !== 5 && kind !== 6 && (mat < 5 || mat > 7) && polyArea > 300
+      && b.height >= 2.5 && b.height < 17 && !inCore(b.cx, b.cz) && Math.hypot(b.cx, b.cz) > 1500) {
+      record.fronts = stripFronts(record);
+      record.frontsOnly = !!record.fronts && mat === 15;
+    }
     surveyedBuckets[mat].push(record);
     const detail = {
+      facade: mat,
       cx: b.cx, cz: b.cz, minX: b.minX, maxX: b.maxX, minZ: b.minZ, maxZ: b.maxZ,
       cornices: [], waterTowers: [], hvacUnits: [], fireEscapes: [], awnings: [], scaffoldSheds: [], footprints: []
     };
+    if (roofDetail && (mat < 5 || mat > 7)) detail.frontages = record.frontages = [];
     const top = b.height + 0.22;
     for (const polygon of b.polygons) {
       const xs = polygon.outer.map((p) => p.x), zs = polygon.outer.map((p) => p.z);
@@ -573,7 +628,7 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
   // Reserve every fire escape before placing storefronts on neighbouring buildings.
   for (const { b, detail, masonry, rand } of detailsToPlace) {
     const neighbours = nearbyReserves(b, 6);
-    for (const reserve of addBuildingDetails(b, detail, { masonry, rand, neighbours })) addReserve(reserve);
+    for (const reserve of addBuildingDetails(b, detail, { masonry, rand, neighbours, roofDetail })) addReserve(reserve);
     // Lamp: details were placed from street level (y = 0); lift them onto the building's ground, sheds onto the
     // sidewalk's where they stand
     for (const list of [detail.cornices, detail.waterTowers, detail.hvacUnits, detail.fireEscapes, detail.awnings]) {
@@ -585,14 +640,16 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
   // (the house-colored blocks left here, materials 5..7, are the big low apartment buildings over 900 m²: houses.js
   // draws every smaller one with its pitched roof, so these keep flat roofs at the survey's height)
   // Lamp: on a phone, or a Mac without much memory (device-tier.js), only the houses near the player are built
+  const signBands = [];
   if (houseRecords.length) {
+    registerHouseSigns(houseRecords, GEO.signs, signBands);
     group.add(TIER.stream
-      ? streamHouses(houseRecords, addresses, { radius: TIER.stream * (TIER.farCut < 1 ? 0.8 : 1), ...groundStreamCenter(), farCut: TIER.farCut })
+      ? await streamHouses(houseRecords, addresses, { radius: TIER.stream * (TIER.farCut < 1 ? 0.8 : 1), ...groundStreamCenter(), farCut: TIER.farCut })
       : buildHouses(houseRecords, addresses));
   }
-  if (churches.length) { group.add(buildChurches(churches)); log(`[churches] ${churches.length}`); }
+  if (churches.length) { group.add(buildChurches(churches, signBands)); log(`[churches] ${churches.length}`); }
   if (canopies.length || (gasStations && gasStations.canopies)) {
-    const gas = buildGasStations(gasStations);
+    const gas = buildGasStations(gasStations, signBands);
     group.add(gas.group);
     colliders.push(...gas.colliders);
   }
@@ -604,14 +661,16 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
   setShopAwnings(allBlocks.flatMap((d) => d.awnings.filter((a) => a.canopy)));
   surveyedBuckets.forEach((items, i) => {
     if (!items.length) return;
-    for (const r of items) r.signFronts = !r.storefronts && r.kind !== 5 && r.kind !== 6 && (i < 5 || i > 7) && r.height >= 3.1;
+    for (const r of items) r.signFronts = !r.storefronts && r.kind !== 5 && r.kind !== 6 && (i < 5 || i > 7) && r.height >= 3;
     for (const r of items) r.facade = i; // (its look, for the far city's block: far-city.js)
-    group.add(createBuildingFootprints(materials[i], items, i < 2 || i >= 5 ? b => nearbyReserves(b, 2) : undefined));
+    group.add(createBuildingFootprints(materials[i], items, b => nearbyReserves(b, 2), groundHeight, signBands));
   });
   {
     const s = shopBayStats();
     log(`[shop bays] ${s.signs} named businesses over their own bays, ${s.bays} bays theirs on ${s.rows} walls`);
   }
+  // the shopping centres' and strip malls' canopies over the walks along their shopfronts (shop-canopies.js)
+  group.add(buildShopCanopies(shopCanopies()));
 
   // Narrow empty lots become sitting areas with trees.
   {
@@ -731,8 +790,10 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
   const MAX_SHEDS = 300;
 
   // 1. Projecting horizontal stone cornices & parapet ledges
-  const corniceMat = new THREE.MeshStandardNodeMaterial({ color: 0xc8bca6, roughness: 0.78, metalness: 0.08 });
-  const corniceInst = new THREE.InstancedMesh(unitBox, corniceMat, MAX_CORNICES);
+  const corniceMat = new THREE.MeshStandardNodeMaterial({ color: roofDetail ? 0xffffff : 0xc8bca6,
+    vertexColors: roofDetail, roughness: 0.78, metalness: 0.08 });
+  const corniceInst = new THREE.InstancedMesh(roofDetail ? corniceGeometry() : unitBox, corniceMat, MAX_CORNICES);
+  corniceInst.name = 'StoneCornices';
   corniceInst.castShadow = true;
   corniceInst.receiveShadow = true;
   corniceInst.frustumCulled = false;
@@ -820,13 +881,15 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     const sideCol = mix(color(0x7c848c), color(0x282e36), max(louverSlat.mul(0.72), panelSeam.mul(0.35)));
     return mix(sideCol, topCol, isTop);
   })();
-  const hvacInst = new THREE.InstancedMesh(unitBox, hvacMat, MAX_HVAC);
+  const handler = roofDetail ? airHandler() : { geo: unitBox, mat: hvacMat };
+  const hvacInst = new THREE.InstancedMesh(handler.geo, handler.mat, MAX_HVAC);
+  hvacInst.name = 'AirHandlers';
   hvacInst.castShadow = hvacInst.receiveShadow = true;
   hvacInst.frustumCulled = false;
   group.add(hvacInst);
 
   // 5. Ground-floor retail canvas awnings & illuminated storefront fascia signs
-  const awningMat = new THREE.MeshStandardNodeMaterial({ color: 0xffffff, roughness: 0.65 });
+  const awningMat = new THREE.MeshStandardNodeMaterial({ vertexColors: roofDetail, roughness: .83 });
   const awningPalette = [
     new THREE.Color(0x9e222e),
     new THREE.Color(0x1f593b),
@@ -834,7 +897,8 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     new THREE.Color(0xd9912b),
     new THREE.Color(0x2d2d32)
   ];
-  const awningInst = new THREE.InstancedMesh(unitBox, awningMat, MAX_AWNINGS);
+  const awningInst = new THREE.InstancedMesh(roofDetail ? shopAwning(TIER.name === 'light') : unitBox, awningMat, MAX_AWNINGS);
+  awningInst.name = 'ShopAwnings';
   awningInst.castShadow = awningInst.receiveShadow = true;
   awningInst.frustumCulled = false;
   // Pre-initialize instanceColor buffer so dynamic updates work cleanly
@@ -876,34 +940,25 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     attribute.needsUpdate = true;
   }
 
-  // (focus2X, focus2Z: the second player's, in split screen, whose half shows the details round them too)
-  let lastStream2X = NaN;
-  let lastStream2Z = NaN;
-  function update(focusX, focusZ, force = false, focus2X = NaN, focus2Z = NaN) {
-    const two = Number.isFinite(focus2X) && Number.isFinite(focus2Z);
+  const updateRoofs = roofDetail ? roofFittings(group, cityUniforms.uInteriorGlow, flagRange) : null;
+  const updateTrim = roofDetail ? facadeTrim(group, materials, flagRange, TIER.name === 'light') : null;
+
+  function update(focusX, focusZ, force = false) {
     const dx = focusX - lastStreamX;
     const dz = focusZ - lastStreamZ;
-    const moved2 = two ? !((focus2X - lastStream2X) ** 2 + (focus2Z - lastStream2Z) ** 2 < 324) : Number.isFinite(lastStream2X);
-    if (!force && (dx * dx + dz * dz) < 324 && !moved2) {
+    if (!force && (dx * dx + dz * dz) < 324) {
       // Player moved less than 18m since last Quadtree stream update
       return;
     }
     lastStreamX = focusX;
     lastStreamZ = focusZ;
-    lastStream2X = two ? focus2X : NaN;
-    lastStream2Z = two ? focus2Z : NaN;
 
     const nearbyBlocks = quadtree.queryRange(focusX, focusZ, STREAM_RADIUS);
-    if (two) {
-      const seen = new Set(nearbyBlocks);
-      for (const blk of quadtree.queryRange(focus2X, focus2Z, STREAM_RADIUS)) if (!seen.has(blk)) nearbyBlocks.push(blk);
-    }
-    // Sort closest blocks first so if any pool hits capacity, closest blocks around the player (either player) always win
-    const away = (blk) => {
-      const d = (blk.cx - focusX) * (blk.cx - focusX) + (blk.cz - focusZ) * (blk.cz - focusZ);
-      return two ? Math.min(d, (blk.cx - focus2X) * (blk.cx - focus2X) + (blk.cz - focus2Z) * (blk.cz - focus2Z)) : d;
-    };
+    // Sort closest blocks first so if any pool hits capacity, closest blocks around the player always win
+    const away = (blk) => (blk.cx - focusX) * (blk.cx - focusX) + (blk.cz - focusZ) * (blk.cz - focusZ);
     nearbyBlocks.sort((a, b) => away(a) - away(b));
+    updateRoofs?.(nearbyBlocks, away);
+    updateTrim?.(nearbyBlocks, focusX, focusZ);
 
     let corniceCount = 0;
     let wtCount = 0;
@@ -946,9 +1001,10 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
       // 3. Rooftop HVAC & mechanical bulkheads
       for (let i = 0; i < blk.hvacUnits.length && hvacCount < MAX_HVAC; i++) {
         const u = blk.hvacUnits[i];
-        dummy.rotation.set(0, u.ry || 0, 0);
+        const turn = roofDetail && u.w < u.d;
+        dummy.rotation.set(0, (u.ry || 0) + (turn ? Math.PI / 2 : 0), 0);
         dummy.position.set(u.x, u.y + u.h * 0.5, u.z);
-        dummy.scale.set(u.w, u.h, u.d);
+        dummy.scale.set(turn ? u.d : u.w, u.h, turn ? u.w : u.d);
         dummy.updateMatrix();
         hvacInst.setMatrixAt(hvacCount++, dummy.matrix);
       }
@@ -956,9 +1012,11 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
       // 5. Retail awnings & illuminated storefront fascia signs
       for (let i = 0; i < blk.awnings.length && awningCount < MAX_AWNINGS; i++) {
         const a = blk.awnings[i];
-        dummy.rotation.set(0, a.ry || 0, a.tilt || 0);
+        if (roofDetail && !a.canopy) continue; // the hem is sewn into this mesh
+        dummy.rotation.set(0, a.ry || 0, roofDetail ? 0 : (a.tilt || 0));
         dummy.position.set(a.x, a.y, a.z);
-        dummy.scale.set(a.w, a.h || 0.75, a.d);
+        if (roofDetail) dummy.scale.set(1, 1, a.d);
+        else dummy.scale.set(a.w, a.h || 0.75, a.d);
         dummy.updateMatrix();
         dummy.rotation.z = 0;
         awningInst.setMatrixAt(awningCount, dummy.matrix);
@@ -1025,7 +1083,9 @@ function buildCityBlocks(scene, landmarkColliders = [], addresses = null, gasSta
     group,
     colliders,
     allBlocks,
+    signBands,
     update,
+    shopStep: updateTrim?.stepTop,
     // Lamp: what the far city (far-city.js) draws as plain blocks beyond the detailed buildings' reach
     farRecords: { surveyed: surveyedBuckets.flat(), houses: houseRecords, churches }
   };

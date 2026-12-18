@@ -1,17 +1,19 @@
 // What's under the player's wheels, for how they drive and sound and what the hands feel:
 // - the road's weather: under the "Now" sky (main.js setRoadWeather), rain or a storm wets the roads and falling snow
 //   (or snow lying on the town, snow-cover.js's uSnow, which leaves slush on the plowed streets) makes them slippery.
-//   Most of it is taken from braking and the pull off the line; cornering grip loses only a little, so turning stays
-//   sharp. Under any other sky the roads are dry.
+//   Rain takes most from braking and the pull off the line, cornering grip only a little; snow takes much of all three,
+//   and lets the tail slide. Under any other sky the roads are dry.
 // - the surface: brick and pavers where OpenStreetMap tags a street so (Detroit St by Kerrytown, N Fourth Ave by the
 //   Farmers Market, N Fifth Ave, Depot St; data/road-surfaces.json from Assets/Tools/build-road-surfaces.py), gravel
 //   and dirt lanes and lots, the parks' dirt and gravel trails and the boardwalks (GEO.trails kinds 1 and 3) and the
 //   footbridges' planks (GEO.riverBridges kind 2), and the
 //   mountain bike trails (data/mtb-trails.json). Everything else is plain pavement.
-import { GEO } from './city-geodata.js';
-import { riverBridges } from './terrain.js';
+import { TRAILS } from './hiking-trails.js';
+import { bridgeDecks } from './terrain.js';
 import { cityUniforms } from './tsl-materials.js';
-import { asset, log } from '../lamp-game.js';
+import { log } from '../lamp-game.js';
+import { asset } from './city-asset.js';
+import { treatmentAt } from './road-map.js';
 
 // the sky now, from weather.js (null: not the "Now" sky, so dry)
 let weather = null;
@@ -20,17 +22,22 @@ export function setRoadWeather(w) { weather = w || null; }
 // How wet and how snowy the roads are now, each 0 to 1, and what that leaves of the tires' grip: `brake` scales the
 // brakes, `pull` the pull off the line (traction control holds it back), `grip` cornering (a little)
 const cond = { wet: 0, snow: 0, brake: 1, pull: 1, grip: 1 };
-export function roadCondition() {
+export function roadCondition(position) {
   const w = weather;
   const raining = w && (w.kind === 'rain' || w.kind === 'storm') ? 1 : 0;
   const falling = w && w.kind === 'snow' ? 1 : 0;
-  // snow lying on the town leaves the plowed streets slushy: a third of falling snow's slip at full cover
-  const lying = w ? 0.35 * Math.max(0, Math.min(1, cityUniforms.uSnow?.value || 0)) : 0;
-  cond.wet = Math.max(raining, falling * 0.6, lying);
-  cond.snow = Math.max(falling, lying);
-  cond.brake = 1 - 0.2 * Math.max(0, cond.wet - cond.snow) - 0.4 * cond.snow;
-  cond.pull = 1 - 0.1 * cond.wet - 0.3 * cond.snow;
-  cond.grip = 1 - 0.04 * cond.wet - 0.1 * cond.snow;
+  // Residual slush on a treated through street vs packed snow on a
+  // side street. In fresh snowfall even the salt runs still slip.
+  const cover = w ? Math.max(0, Math.min(1, cityUniforms.uSnow?.value || 0)) : 0;
+  const route = position && (cover || falling) ? treatmentAt(position.x, position.z) : 0;
+  const lying = cover * (.35 - .21 * route);
+  cond.wet = Math.max(raining, falling * .6, lying);
+  cond.snow = Math.max(falling * (1 - .27 * Math.max(0, route)), lying);
+  // (snow is slippery: half the brakes and the pull gone in falling snow, and the bends' grip with them, so the car
+  // slides wide and its tail steps out: controllers.js roadDrive's `slick`)
+  cond.brake = 1 - 0.2 * Math.max(0, cond.wet - cond.snow) - 0.55 * cond.snow;
+  cond.pull = 1 - 0.1 * cond.wet - 0.5 * cond.snow;
+  cond.grip = 1 - 0.04 * cond.wet - 0.45 * cond.snow;
   return cond;
 }
 
@@ -61,16 +68,16 @@ async function load() {
   loading = true;
   // the parks' dirt and gravel trails and the boardwalks
   let n = 0;
-  for (const t of GEO.trails || []) {
+  for (const t of TRAILS) {
     if (t.length < 6 || (t[0] !== 1 && t[0] !== 3)) continue;
     addLine(t[0] === 3 ? SURFACE.boards : SURFACE.dirt, t[1] / 2 + 0.2, t, 2);
     n++;
   }
   // Lamp: and the river's footbridges (river.js), plank decks like the boardwalks: the Border to Border Trail's over the
   // Huron and its ponds knock under the wheels too
-  for (const b of riverBridges()) {
-    if (b[0] !== 2 || b.length < 6) continue;
-    addLine(SURFACE.boards, b[1] / 2 + 0.2, b, 2);
+  for (const b of bridgeDecks()) {
+    if (b.kind !== 2) continue;
+    addLine(SURFACE.boards, b.half + .2, b.points.flatMap(p => [p[0], p[1]]), 0);
     n++;
   }
   const json = async (path) => {

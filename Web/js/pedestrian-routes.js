@@ -1,5 +1,50 @@
 import { CROSSWALK } from './road-network.js';
-import { alongOpenSpan } from './terrain.js';
+import { bikeway } from './downtown-counts.js';
+import { alongOpenSpan, footbridgeTop, groundUnderStreets, riverBridges, riverDepth, waterLevel } from './terrain.js';
+
+// The survey ends most park paths at a bridge and starts them again
+// on the opposite bank. Connect those exact ends only where the
+// constructed deck actually supports the path along its entire length.
+export function pathsAcrossWater(paths) {
+  const ends = new Map(), routes = [];
+  const key = (x, z) => x + ',' + z;
+  const submerged = (t, i, j) => {
+    const x = t[i], z = t[i + 1];
+    if (riverDepth(x, z) <= .1) return false;
+    const h = waterLevel(x, z) ?? -Infinity;
+    if (groundUnderStreets(x, z) >= h - .1) return false;
+    const dx = t[j] - x, dz = t[j + 1] - z, l = Math.hypot(dx, dz) || 1;
+    return footbridgeTop(x, z, dx / l, dz / l) < h + .15;
+  };
+  for (const t of paths) {
+    if (t.length < 6 || t[0] > 2) continue;
+    // Two dirt paths at the foot of the cascades now end in the
+    // widened channel. Keep their walkers on the dry approach.
+    let a = 2, b = t.length - 2;
+    while (a < b && submerged(t, a, a + 2)) a += 2;
+    while (a < b && submerged(t, b, b - 2)) b -= 2;
+    if (b <= a) continue;
+    const path = a === 2 && b === t.length - 2 ? t : [t[0], t[1], ...t.slice(a, b + 2)];
+    routes.push(path);
+    ends.set(key(t[a], t[a + 1]), path);
+    ends.set(key(t[b], t[b + 1]), path);
+  }
+  next: for (const b of riverBridges()) {
+    if (b[0] !== 2 || b.length < 6) continue;
+    const first = ends.get(key(b[2], b[3])), last = ends.get(key(b.at(-2), b.at(-1)));
+    if (!first || !last || first === last) continue;
+    for (let i = 2; i + 3 < b.length; i += 2) {
+      const dx = b[i + 2] - b[i], dz = b[i + 3] - b[i + 1], l = Math.hypot(dx, dz);
+      const steps = Math.max(1, Math.ceil(l / 2));
+      if (l < .05) continue next;
+      for (let k = 0; k <= steps; k++) {
+        if (!Number.isFinite(footbridgeTop(b[i] + dx * k / steps, b[i + 1] + dz * k / steps, dx / l, dz / l))) continue next;
+      }
+    }
+    routes.push([0, ...b.slice(1)]);
+  }
+  return routes;
+}
 
 // Lazily connected sidewalk tracks; junctions stay on the same curb island. Crosswalk tracks are separate,
 // and pedestrian-system.js checks traffic permissions before entering them.
@@ -47,8 +92,14 @@ function createPedestrianRoutes({ walkable, onSidewalk }, blockAt, trails = null
     // (Lamp: none along a freeway or its ramps, which have no sidewalks: road-network.js `freeway`)
     if (e.freeway) return result;
     // Two walking lines on each side leave room for people to pass or stop together.
+    const counted = e.general && bikeway(e);
     for (const sign of [-1, 1]) {
-      for (const inset of [1.7, 2.8]) {
+      const first = result.length;
+      for (const inset of [1.7, 2.8, 3.45]) {
+        // On wide walks like William by St Mary, both lines can be blocked
+        // at the corner. Only try the back of the walk if it is actually paved.
+        const wide = inset > 3;
+        if (wide && (!counted || result.length !== first)) break;
         const off = sign * (e.half + inset);
         const a = { x: e.sx + e.rx * off, z: e.sz + e.rz * off };
         const b = { x: a.x + e.dx * e.len, z: a.z + e.dz * e.len };
@@ -56,7 +107,14 @@ function createPedestrianRoutes({ walkable, onSidewalk }, blockAt, trails = null
         // (no walking along a road's median: it's crossed at a crosswalk, not walked)
         if (!block || block.median || blockAt(b.x, b.z) !== block) continue;
         if (!e.general && (!onSidewalk(a.x, a.z) || !onSidewalk(b.x, b.z))) continue;
-        const points = clear(a, b, block) ? [a, b] : detour(a, b, block);
+        if (wide) {
+          let paved = true;
+          for (let s = 1; s < e.len - 1; s++) {
+            if (!onSidewalk(a.x + e.dx * s, a.z + e.dz * s)) { paved = false; break; }
+          }
+          if (!paved || !clear(a, b, block)) continue;
+        }
+        const points = wide || clear(a, b, block) ? [a, b] : detour(a, b, block, counted ? sign * inset : 0);
         for (let i = 1, previous = null; i < points.length; i++) {
           const track = segment(points[i - 1], points[i], { edge: e, from: e.from, to: e.to, block });
           if (previous) { previous.after = track; track.before = previous; }
@@ -152,11 +210,18 @@ function createPedestrianRoutes({ walkable, onSidewalk }, blockAt, trails = null
   }
 
   // Search a small sidewalk strip only when its usual walking line is blocked. The edge keeps the result.
-  function detour(a, b, block) {
+  function detour(a, b, block, curb = 0) {
     const len = Math.hypot(b.x - a.x, b.z - a.z), ux = (b.x - a.x) / len, uz = (b.z - a.z) / len;
     const rows = Math.max(2, Math.ceil(len / 2)), width = 9, middle = 4;
     const step = len / rows;
-    const sidewalkClear = (p, q) => cornerClear(p, q, block, true);
+    // Surveyed walks can end just short of the corner rectangles (William at
+    // Thompson). Stay inside the same narrow strip as a straight walk there,
+    // checking the whole detour for buildings, street furniture and the curb.
+    const inStrip = p => {
+      const inset = Math.abs(curb + (p.z - a.z) * ux - (p.x - a.x) * uz);
+      return inset >= 1.05 && inset <= 2.85;
+    };
+    const sidewalkClear = (p, q) => curb ? inStrip(p) && inStrip(q) && clear(p, q, block) : cornerClear(p, q, block, true);
     if (!sidewalkClear(a, a) || !sidewalkClear(b, b)) return [];
     const lead = Math.min(8, len / 3);
     for (const offset of [0.6, -0.6, 1.2, -1.2]) {
@@ -280,14 +345,13 @@ function createPedestrianRoutes({ walkable, onSidewalk }, blockAt, trails = null
   function buildTrails() {
     trailGrid = new Map(); pointGrid = new Map();
     const push = (grid, k, v) => { let c = grid.get(k); if (!c) grid.set(k, (c = [])); c.push(v); };
-    for (const t of trails || []) {
-      if (t.length < 6 || t[0] > 2) continue;
+    for (const t of pathsAcrossWater(trails || [])) {
       const kind = t[0], chain = [];
       let previous = null;
       for (let i = 4; i < t.length; i += 2) {
         const a = { x: t[i - 2], z: t[i - 1] }, b = { x: t[i], z: t[i + 1] };
         if (Math.hypot(b.x - a.x, b.z - a.z) < 0.05) continue;
-        const track = segment(a, b, { trail: true, kind, width: t[1], chain, index: chain.length });
+        const track = segment(a, b, { trail: true, kind, width: t[1], chain });
         if (previous) { previous.after = track; track.before = previous; }
         chain.push(track);
         previous = track;

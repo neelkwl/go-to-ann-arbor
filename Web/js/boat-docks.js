@@ -1,6 +1,11 @@
 import * as THREE from 'three/webgpu';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { asset, log } from '../lamp-game.js';
+import { fitMoorings } from './dock-fit.js';
+import { log } from '../lamp-game.js';
+import { asset } from './city-asset.js';
+import { kayakGeometry } from './touring-kayak.js';
+import { board, timberMaterial } from './timber.js';
+import { cityUniforms } from './tsl-materials.js';
 import { groundHeight, nearestWater, riverDepth, riverbedHeight, waterLevel } from './terrain.js';
 
 // Lamp: the docks and boat launches on the Huron and its ponds (data/boat-docks.json, Assets/Tools/build-boat-docks.py),
@@ -20,8 +25,13 @@ const hash = (x, z) => { const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.54
 function deckGeometry() {
   const parts = [];
   const n = 10;
-  for (let k = 0; k < n; k++) parts.push(new THREE.BoxGeometry(1 / n - 0.012, 0.045, 1).translate(-0.5 + (k + 0.5) / n, -0.0225, 0));
-  for (const s of [-0.42, 0.42]) parts.push(new THREE.BoxGeometry(1, 0.16, 0.05).translate(0, -0.125, s));
+  for (let k = 0; k < n; k++) {
+    const g = board(new THREE.BoxGeometry(1 / n - .005, .045, 1), k, 2, true);
+    parts.push(g.translate(-.5 + (k + .5) / n, -.0225, 0));
+  }
+  for (const s of [-.42, .42]) {
+    parts.push(board(new THREE.BoxGeometry(1, .16, .05), s + 1, SECTION, false, false).translate(0, -.125, s));
+  }
   return mergeGeometries(parts.map(flat));
 }
 // a post, its top at 0 and running 1 down (scaled to the water's depth and a little into the bed)
@@ -69,7 +79,7 @@ function gunwaleGeometry(L, B, H, r = 0.022) {
   return new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, true), 144, r, 6, true);
 }
 const BOATS = {
-  kayak: { L: 1.8, B: 0.32, H: 0.2, open: false, seats: 0 },
+  kayak: { L: 1.885, B: .375, H: .2, open: false, seats: 0 },
   canoe: { L: 2.4, B: 0.42, H: 0.34, open: true, seats: 3 },
   rowboat: { L: 1.9, B: 0.7, H: 0.42, open: true, seats: 3, benches: true }
 };
@@ -119,6 +129,7 @@ function createBoatDocks(group, data) {
       tied++;
     }
   }
+  fitMoorings(moored, runs, riverDepth, waterLevel);
   // the launches: a ramp from the bank down into the water toward the nearest open water
   let launches = 0;
   for (let i = 0; i + 1 < S.length; i += 2) {
@@ -138,7 +149,7 @@ function createBoatDocks(group, data) {
     launches++;
   }
 
-  const wood = new THREE.MeshStandardNodeMaterial({ color: 0x8a6a4a, roughness: 0.85 });
+  const wood = timberMaterial(cityUniforms, 0x836245);
   const piling = new THREE.MeshStandardNodeMaterial({ color: 0x4f3d2c, roughness: 0.9 });
   const concrete = new THREE.MeshStandardNodeMaterial({ color: 0x9c9a94, roughness: 0.92 });
   const hullMat = new THREE.MeshStandardNodeMaterial({ color: 0xffffff, roughness: 0.45, side: THREE.DoubleSide });
@@ -164,6 +175,13 @@ function createBoatDocks(group, data) {
   inst(rampGeometry(), concrete, ramps, 420);
   const boatMeshes = {};
   for (const [kind, b] of Object.entries(BOATS)) {
+    if (kind === 'kayak') {
+      const kit = kayakGeometry();
+      const gel = new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: .325 });
+      const trim = new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: .63, side: THREE.DoubleSide });
+      boatMeshes[kind] = [inst(kit.hull, gel, boats[kind], 300, true), inst(kit.cockpit, trim, boats[kind], 300)];
+      continue;
+    }
     boatMeshes[kind] = [inst(hullShape(b.L, b.B, b.H, b.open), hullMat, boats[kind], 300, true)];
     if (b.seats) boatMeshes[kind].push(inst(seatsGeometry(b.L, b.B, b.H, b.seats, b.benches), seatMat, boats[kind], 160));
   }
@@ -247,18 +265,22 @@ function createBoatDocks(group, data) {
       return push.x || push.z ? { x: push.x, z: push.z, struck: 0 } : null;
     },
     // a boat tied up at a dock within `reach` of (x, z), or null
-    nearest(x, z, reach) {
+    nearest(x, z, reach, kind, out) {
       let best = null, bd = reach * reach;
       const i0 = Math.floor((x - reach) / 64), i1 = Math.floor((x + reach) / 64), j0 = Math.floor((z - reach) / 64), j1 = Math.floor((z + reach) / 64);
       for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
         const b = buckets.get(key(i, j));
         if (!b) continue;
         for (const m of b.boats) {
-          if (m.taken) continue;
+          if (m.taken || (kind && m.kind !== kind)) continue;
           // the nearest point along its hull
           const dx = x - m.x, dz = z - m.z, along = Math.max(-m.L, Math.min(m.L, dx * m.tx + dz * m.tz));
           const d = (dx - m.tx * along) ** 2 + (dz - m.tz * along) ** 2;
-          if (d < bd) { bd = d; best = { i: moored.indexOf(m), kind: m.kind, x: m.x, z: m.z, d: Math.sqrt(d) }; }
+          if (d < bd) {
+            bd = d; best ??= out ?? {};
+            best.i = moored.indexOf(m); best.kind = m.kind;
+            best.x = m.x; best.z = m.z; best.d = Math.sqrt(d);
+          }
         }
       }
       return best;

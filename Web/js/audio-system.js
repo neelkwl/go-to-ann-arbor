@@ -1,9 +1,10 @@
 import { createSynthResources, createMotorVoice, setControlRate } from './audio-synthesis.js';
-import { createEventResources, playEvent, createWindVoice } from './audio-events.js';
+import { createEventResources, playEvent, createWindVoice, loadDogBarks } from './audio-events.js';
 import { CityAudioSources } from './audio-sources.js';
 import { CityAcoustics } from './audio-acoustics.js';
 import { playRailHorn, createBellVoice } from './rail-sounds.js';
 import { createRideVoice, ringBell } from './audio-ride.js';
+import { playCarHorn } from './car-horn.js';
 import { TIER, XBOX } from './device-tier.js';
 import { groundHeight } from './terrain.js';
 // Lamp: Burton Tower's bells, self-contained (burton-bells.js)
@@ -35,7 +36,8 @@ function motorVoice(context, resources, kind, output, player) {
 // synthesis (a few hundred ms) is not left to the first key press's handler. Made at 48 kHz, which a context at another
 // rate resamples as it plays; the periodic waves (which belong to a context) are made when it is, and the reverb's
 // impulse, which a convolver takes only at the context's own rate, is resampled then (fitResources).
-const PREPARED_RATE = 48000;
+// (24 kHz on a phone, not the Xbox: half the memory for every buffer, its sounds' top above 12 kHz given up)
+const PREPARED_RATE = TIER.name === 'phone' && !XBOX ? 24000 : 48000;
 function prepareResources() {
   if (typeof AudioBuffer !== 'function') return null;
   try {
@@ -76,10 +78,10 @@ function fitResources(context, resources) {
 // the Cube's clang when a car hits it (the-cube.js), heard across Regents Plaza
 // and a playground swing's chain creaking on its hook (playgrounds.js), heard across the playground
 // (and the screech of steel on the road, a power line's arc, a sheared pump's vapour and a fence going over)
-const STEEL_REACH = { clang: [5, 140], creak: [1.5, 30], backup: [14, 160], scrape: [5, 110], arc: [8, 220], vent: [3, 50], fence: [3, 70] };
+const STEEL_REACH = { clang: [5, 140], creak: [1.5, 30], backup: [14, 160], scrape: [5, 110], arc: [8, 220], vent: [3, 50], fence: [3, 70], meter: [3, 80] };
 // the player's own car's pops on the overrun: a crack heard down the street, not only beside the pipes
 const OWN_REACH = { pop: [3, 60] };
-const ANIMAL_REACH = { chatter: [1.5, 30], quack: [3, 70], honk: [6, 150], hiss: [1.2, 18], wingbeat: [2, 40], hawk: [40, 420], snort: [4, 90], coo: [1.2, 22], caw: [6, 160], chirp: [1, 28] };
+const ANIMAL_REACH = { bark: [5, 65], whistle: [6, 78], praise: [3, 35], chatter: [1.5, 30], quack: [3, 70], honk: [6, 150], hiss: [1.2, 18], wingbeat: [2, 40], hawk: [40, 420], snort: [4, 90], coo: [1.2, 22], caw: [6, 160], chirp: [1, 28] };
 
 // Direct sound is muffled behind buildings; the shared reflection path keeps some diffuse sound around corners.
 // All voices share one short convolution and the existing collision grid, with no mesh traversal or per-voice reverb.
@@ -163,7 +165,8 @@ class CityAudioSystem {
     this.limits = XBOX ? { motors: 4, sirens: 1, events: 4 } : smallDevice ? { motors: 6, sirens: 1, events: 5 } : { motors: 8, sirens: 2, events: 8 };
     // the buffers made while the city loads, not at the first key (prepareResources)
     this.prepared = null;
-    if (this.supported && this.enabled) setTimeout(() => { if (!this.context && !this.disposed) this.prepared ??= prepareResources(); }, 0);
+    // (on a phone, not the Xbox, at the first touch instead (unlock): not held through the loading's peak)
+    if (this.supported && this.enabled && !(TIER.name === 'phone' && !XBOX)) setTimeout(() => { if (!this.context && !this.disposed) this.prepared ??= prepareResources(); }, 0);
     this.motors = new Map();
     this.sirens = new Map();
     this.events = [];
@@ -173,8 +176,11 @@ class CityAudioSystem {
     this.haveListener = false;
     this.accumulator = 0;
     this.lastHorn = -Infinity;
+    this.driverHorn = null;
     this.collisionPairs = new WeakMap();
     this.collisionSequence = 0;
+    this.petSource = { id: '', x: 0, y: 0, z: 0, seed: 0 };
+    this.petOptions = { intensity: 1, size: 1, priority: true };
     this.collisionSystems = [simulation.controllerManager, simulation.trafficSystem];
     this.onCollision = (impact) => this.crash(impact);
     for (const system of this.collisionSystems) system.setCollisionListener?.(this.onCollision);
@@ -234,6 +240,7 @@ class CityAudioSystem {
     const prepared = this.prepared ?? prepareResources();
     this.prepared = null;
     this.resources = prepared ? fitResources(context, prepared) : createEventResources(context, createSynthResources(context));
+    loadDogBarks(context,this.resources).catch(error => console.warn('[audio] Dog bark recording unavailable',error));
     this.mix = context.createGain();
     this.compressor = context.createDynamicsCompressor();
     this.compressor.threshold.value = -16;
@@ -280,6 +287,8 @@ class CityAudioSystem {
   }
 
   reset() {
+    this.driverHorn?.stop();
+    this.driverHorn = null;
     for (const pool of [this.motors, this.sirens]) {
       for (const slot of pool.values()) { slot.voice.dispose(); slot.emitter.dispose(); }
       pool.clear();
@@ -542,6 +551,18 @@ class CityAudioSystem {
   }
 
   // One sound where the player is: a paddle's splash or a car door (main.js)
+  dog(kind, at, strength = 1, breed = 0) {
+    if (!this.ready || !this.enabled || this.context?.state !== 'running' || document.hidden) return;
+    const source = this.petSource, options = this.petOptions;
+    source.id = kind;
+    source.x = at.x; source.y = at.y + (kind === 'whistle' ? 1.53 : kind === 'bark' ? .63*strength : 0); source.z = at.z;
+    source.seed = ++this.collisionSequence;
+    options.breed = breed;
+    options.size = kind === 'bark' ? strength : 1;
+    options.intensity = kind === 'bark' ? 1 : strength;
+    this.emit(kind, source, options);
+  }
+
   cue(kind, at, intensity = 1) {
     if (!this.ready || !this.enabled || this.context?.state !== 'running' || document.hidden) return;
     this.emit(kind, { id: kind, x: at.x, y: at.y + 0.3, z: at.z, seed: ++this.collisionSequence }, { intensity, priority: true });
@@ -576,8 +597,11 @@ class CityAudioSystem {
       if (this.trainHorn(entity.train.hornAt, 0, 'long')) this.lastTrainHorn = now;
       return;
     }
-    if (now - this.lastHorn < 0.8) return;
-    if (this.emit('horn', { id: entity, ...entity.position, heading: entity.heading, seed: 4 }, { intensity: 0.7, priority: true })) this.lastHorn = now;
+    // This voice is independent of the traffic event pool and its cooldown.
+    this.driverHorn?.stop();
+    this.driverHorn = playCarHorn(this.context, this.mix, entity.cockpit?.layout);
+    this.lastHorn = now;
+    return this.driverHorn;
   }
 
   // The player's tires sliding (handbrake, hard braking, a drifting tail): a rubbery squeal that rises with how hard
@@ -640,12 +664,12 @@ class CityAudioSystem {
       { intensity: 0.7 + Math.random() * 0.3, rowdy: car.popRowdy, priority: true });
     }
     this.lastPops = pops;
-    // a motorbike's front coming down from a wheelie (controllers.js wheelie counts them in `thumps`)
+    // A wheelie coming down or the BMX landing a jump.
     const thumps = car.thumps || 0;
     if (thumps > this.lastThumps && this.ready && this.enabled && this.haveListener
       && this.context?.state === 'running' && !document.hidden) {
       this.emit('thud', { id: car, x: car.position.x, y: car.position.y + 0.3, z: car.position.z, seed: ++this.collisionSequence },
-        { intensity: 0.35, priority: true });
+        { intensity: car.bmx ? .24 : .35, bmx: !!car.bmx, priority: true });
     }
     this.lastThumps = thumps;
   }
@@ -715,9 +739,11 @@ class CityAudioSystem {
     const now = this.context.currentTime;
     const on = this.enabled && this.context.state === 'running' && !document.hidden;
     const rolling = on && entity && (mode === 'car' || mode === 'cyclist') && !entity.airborne && !entity.machine;
-    const surface = rolling ? entity.surface || 0 : 0, wet = rolling ? entity.roadWet || 0 : 0;
+    const sled = on && entity?.sled?.run;
+    const surface = sled ? 'sled' : rolling ? entity.surface || 0 : 0;
+    const wet = sled ? Math.min(1, sled.brake + Math.abs(sled.slide) * .46) : rolling ? entity.roadWet || 0 : 0;
     if (!this.rideVoice && (surface || wet > 0)) this.rideVoice = createRideVoice(this.context, this.resources.noise, this.mix);
-    this.rideVoice?.update(surface, rolling ? Math.abs(entity.speed) : 0, wet, mode === 'cyclist' || Boolean(entity?.bike), now);
+    this.rideVoice?.update(surface, rolling || sled ? Math.abs(entity.speed) : 0, wet, mode === 'cyclist' || Boolean(entity?.bike), now);
     const shifts = mode === 'cyclist' ? entity.shifts || 0 : null;
     if (shifts !== null && this.lastShifts != null && shifts !== this.lastShifts && on) {
       (this.rideVoice ??= createRideVoice(this.context, this.resources.noise, this.mix)).click(now);

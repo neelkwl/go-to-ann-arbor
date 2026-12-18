@@ -5,12 +5,17 @@
 // subdivisions (streets of the newer kind, cls 6), or on streets too short to need a run. Placed from the road graph
 // (GEO.roadGraph), seeded by place, so a street always has its poles on the same side.
 import * as THREE from 'three/webgpu';
-import { float, smoothstep, length, positionWorld, cameraPosition, color } from 'three/tsl';
+import { float, smoothstep, length, positionWorld, cameraPosition, color, uv, texture, positionGeometry,
+  vec2, mix, abs, max, step } from 'three/tsl';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { GEO } from './city-geodata.js';
+import { railGrid } from './rail-grid.js';
 import { blockAt } from './city-config.js';
 import { curbCuts } from './yards.js';
 import { groundHeight } from './terrain.js';
+import { blockLift } from './wheel-support.js';
+import { sawnTimber } from './timber.js';
+import { bumpNormal } from './surface-tile.js';
 import { TIER } from './device-tier.js';
 import { log } from '../lamp-game.js';
 
@@ -18,18 +23,109 @@ const SPAN = 40; // m between poles
 const END = 9; // no pole this close to a link's ends (the corners)
 const POLE_H = 10.5;
 const ARM_Y = 9.6;
+const FOOT_R = .16, TIP_R = .11, ARM_HALF = 1.2, ARM_R = .05;
+
+// Expanded only on impact. These rings sample the taper for ground
+// fitting. The crossarm rolls down onto the ground with the shaft.
+function poleStem() {
+  return Array.from({ length: 8 }, (_, i) => {
+    const t = i / 7;
+    return Object.assign(new THREE.Vector3(this.x, this.g + POLE_H * t, this.z), { r: FOOT_R + t * (TIP_R - FOOT_R) });
+  });
+}
+function poleArm() {
+  return [-ARM_HALF, ARM_HALF].map(s =>
+    Object.assign(new THREE.Vector3(this.x + Math.cos(this.yaw) * s, this.g + ARM_Y, this.z - Math.sin(this.yaw) * s), { r: ARM_R }));
+}
 const CELL = 500; // the wires are cut into cells this size, for culling
 const WIRES_GONE = 260; // (m) where they've faded out altogether: past it, a cell of them isn't drawn (scene-culling.js)
 // where the wires are underground: the downtown core and central campus (x east, z south of Main & Liberty, m)
 const UNDERGROUND = [[-300, 700, -170, 300], [700, 1450, -250, 820], [-120, 420, 1250, 1900]];
 const underground = (x, z) => UNDERGROUND.some(([x0, x1, z0, z1]) => x > x0 && x < x1 && z > z0 && z < z1);
 
+// Lamp: the squirrels' way along the wires (animals.js): each standing pole as a trunk to climb, and the phone line
+// (the higher of the two low lines, off the pole's middle) from it to the next pole along the run, as a path to run.
+// Rebuilt with the poles
+const PHONE_Y = 6.6, PHONE_SAG = 0.45;
+let PERCHES = [];
+const perchOf = (p) => p.perch ??= { x: p[0], z: p[2], g: p[1], trunk: 0.16, height: POLE_H, pole: p, wireH: PHONE_Y,
+  get down() { return !!p.fallen; } };
+// the standing poles within r of x, z that carry a wire
+function polesNear(x, z, r) {
+  const out = [];
+  for (const t of PERCHES) if (!t.down && (t.x - x) ** 2 + (t.z - z) ** 2 < r * r) out.push(t);
+  return out;
+}
+// the phone line's spans off a pole's perch, as [span, the pole at its other end], both poles standing
+function wiresFrom(t) {
+  const out = [];
+  for (const sp of t.pole.spans || []) {
+    const o = sp.p === t.pole ? sp.q : sp.p;
+    if (!o.fallen && !t.pole.fallen) out.push([sp, perchOf(o)]);
+  }
+  return out;
+}
+// a point on the phone line from perch `a` to perch `b`, u of the way (0 to 1), into out [x, y, z]
+function wirePoint(a, b, u, out) {
+  out[0] = a.x + (b.x - a.x) * u;
+  out[1] = a.g + PHONE_Y + (b.g - a.g) * u - PHONE_SAG * 4 * u * (1 - u);
+  out[2] = a.z + (b.z - a.z) * u;
+  return out;
+}
+
 const hash = (x, z) => { const v = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453; return v - Math.floor(v); };
 
-function buildUtilityPoles(group) {
+// Use the board grain already resident for the bridges. Unroll the
+// tapered shaft, turn the grain lengthwise along the crossarm and
+// leave the cut ends exposed when a pole comes down.
+function cedar(weather) {
+  const mat = new THREE.MeshStandardNodeMaterial();
+  const p = positionGeometry, radius = length(p.xz);
+  const arm = step(.163, radius);
+  const grain = texture(sawnTimber(), mix(vec2(p.y.mul(.358), uv().x),
+    vec2(p.x.mul(.42), p.y.add(p.z).mul(1.6)), arm));
+  const end = step(.001, p.y).mul(step(p.y, POLE_H - .001)).oneMinus();
+  const ring = radius.add(grain.b.mul(.004)).mul(704).sin();
+  const sun = mix(color(0x63442d), color(0x907f6b), smoothstep(.19, .82, grain.b));
+  const fibres = sun.mul(grain.r.mul(1.64).add(.14));
+  const cut = color(0x946e4e).mul(ring.mul(.14).add(.95));
+  const toe = smoothstep(.14, .61, p.y.add(grain.b.mul(.22))).mul(.48).add(.52);
+  const rain = weather?.uRoadWetness ?? float(0);
+  const wood = mix(fibres.mul(toe), cut, end).mul(rain.mul(-.27).add(1));
+  // The small metal ID plate is part of the same material. Filter it
+  // out before it shrinks below a pixel on a distant pole.
+  const edge = max(abs(p.z).sub(.046), abs(p.y.sub(1.82)).sub(.092));
+  const w = edge.fwidth().max(.001);
+  const plate = smoothstep(w, w.negate(), edge).mul(smoothstep(.18, .045, w)).mul(step(0, p.x));
+  mat.colorNode = mix(wood, color(0xbaaf95), plate);
+  mat.roughnessNode = mix(rain.mul(-.32).add(.88), .46, plate);
+  mat.metalnessNode = plate.mul(.57);
+  mat.normalNode = bumpNormal(mix(grain.g.mul(.0024), ring.mul(.00031), end).mul(plate.oneMinus()));
+  return mat;
+}
+
+// Rolled edges, clamping band and inset lid. These same ten faces
+// determine which way the loose can comes to rest (cart-rest.js).
+function transformerCan() {
+  const profile = [[0, 0, .37], [.274, 0, .46], [.294, .02, .69], [.294, .055, .89],
+    [.282, .06, .63], [.282, .13, .95], [.282, .777, 1.15], [.282, .815, .61],
+    [.3, .827, .38], [.3, .865, .49], [.276, .877, .92], [.266, .9, 1.08], [0, .9, 1.08]];
+  const g = new THREE.LatheGeometry(profile.map(([r, y]) => new THREE.Vector2(r, y)), 10);
+  const tint = new THREE.BufferAttribute(new Float32Array(g.attributes.position.count * 3), 3);
+  for (let i = 0; i < tint.count; i++) {
+    const v = profile[i % profile.length][2];
+    tint.setXYZ(i, v, v, v);
+  }
+  g.setAttribute('color', tint);
+  return g;
+}
+
+function buildUtilityPoles(group, paved, weather, byRail = null) {
   group.name = 'UtilityPoles';
+  PERCHES = [];
   if (TIER.name === 'phone') return { poles: 0, spans: 0, obstacles: [] };
   const G = GEO.roadGraph, N = G.nodes;
+  const nearTrack = railGrid(GEO.rail);
   // curb cuts (driveways) in 20 m cells, to keep the poles off them
   const C = curbCuts(), cuts = new Map();
   for (let i = 0; i < C.length; i += 5) {
@@ -77,8 +173,15 @@ function buildUtilityPoles(group) {
       // nudged along the curb off a driveway, else left out (and the run broken there)
       let ok = false;
       for (const d of [0, 2.5, -2.5, 5, -5]) {
-        const px = x + tx * d, pz = z + tz * d;
-        if (blockAt(px, pz) && !onCut(px, pz) && !underground(px, pz)) { x = px; z = pz; ok = true; break; }
+        let px = x + tx * d, pz = z + tz * d;
+        if (byRail?.(px, pz)) {
+          // The wire and collider follow the relocated stem. Place the
+          // pole on the far side of the beam, clear of the steel posts.
+          px -= tz * side * .99;
+          pz += tx * side * .99;
+          if (byRail(px, pz)) continue;
+        }
+        if (blockAt(px, pz) && !onCut(px, pz) && !underground(px, pz) && !nearTrack(px, pz, 3.1)) { x = px; z = pz; ok = true; break; }
       }
       if (!ok) { if (run.length > 1) runs.push(run); run = []; continue; }
       const p = [x, groundHeight(x, z), z, Math.atan2(tx, tz), hash(x, z) < 0.12];
@@ -91,34 +194,37 @@ function buildUtilityPoles(group) {
 
   // The poles: a tapered weathered cedar pole with its crossarm (across the line), two insulators' braces, and a
   // transformer can on some
-  const wood = new THREE.MeshStandardNodeMaterial({ color: 0x6e5e4c, roughness: 0.95 });
-  const gray = new THREE.MeshStandardNodeMaterial({ color: 0x8a8d8f, roughness: 0.6, metalness: 0.4 });
+  const wood = cedar(weather);
+  const gray = new THREE.MeshStandardNodeMaterial({ color: 0x898f91, roughness: .59, metalness: .42, vertexColors: true });
   const poleGeo = mergeGeometries([
-    new THREE.CylinderGeometry(0.11, 0.16, POLE_H, 7).translate(0, POLE_H / 2, 0),
-    new THREE.BoxGeometry(2.4, 0.1, 0.1).translate(0, ARM_Y, 0),
+    new THREE.CylinderGeometry(TIP_R, FOOT_R, POLE_H, 10).translate(0, POLE_H / 2, 0),
+    new THREE.BoxGeometry(ARM_HALF * 2, ARM_R * 2, ARM_R * 2).translate(0, ARM_Y, 0),
     new THREE.BoxGeometry(0.05, 0.6, 0.05).rotateZ(0.8).translate(-0.4, ARM_Y - 0.25, 0),
     new THREE.BoxGeometry(0.05, 0.6, 0.05).rotateZ(-0.8).translate(0.4, ARM_Y - 0.25, 0)
   ]);
-  const canGeo = mergeGeometries([
-    new THREE.CylinderGeometry(0.3, 0.3, 0.9, 10).translate(0, 7.9, 0.38),
-    ...[-1.05, 0, 1.05].map((ax) => new THREE.CylinderGeometry(0.04, 0.05, 0.16, 6).translate(ax, ARM_Y + 0.13, 0))
-  ]);
+  // Give the can its own transform so it can break free without
+  // taking the insulators (and their wire ends) with it.
+  const canGeo = transformerCan();
   const insGeo = mergeGeometries([-1.05, 0, 1.05].map((ax) => new THREE.CylinderGeometry(0.04, 0.05, 0.16, 6).translate(ax, ARM_Y + 0.13, 0)));
+  insGeo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(insGeo.attributes.position.count * 3).fill(.63), 3));
   const dummy = new THREE.Object3D();
   const at = (p) => { dummy.position.set(p[0], p[1], p[2]); dummy.rotation.set(0, p[3], 0); dummy.updateMatrix(); return dummy.matrix; };
   const polesMesh = new THREE.InstancedMesh(poleGeo, wood, poles.length);
   poles.forEach((p, i) => polesMesh.setMatrixAt(i, at(p)));
-  const withCan = poles.filter((p) => p[4]), bare = poles.filter((p) => !p[4]);
+  const insMesh = new THREE.InstancedMesh(insGeo, gray, poles.length);
+  poles.forEach((p, i) => insMesh.setMatrixAt(i, at(p)));
+  const withCan = poles.filter((p) => p[4]);
   const cansMesh = new THREE.InstancedMesh(canGeo, gray, Math.max(1, withCan.length));
-  withCan.forEach((p, i) => { cansMesh.setMatrixAt(i, at(p)); p.top = [cansMesh, i]; });
+  // Cell meshes share the vertices but get new geometry wrappers.
+  // The ground fit after a fall needs the one small cylinder on the CPU.
+  cansMesh.userData.keepArrays = true;
+  const mount = new THREE.Matrix4().makeTranslation(0, 7.45, .38);
+  withCan.forEach((p, i) => { cansMesh.setMatrixAt(i, at(p).multiply(mount)); p.can = i; });
   cansMesh.count = withCan.length;
-  const insMesh = new THREE.InstancedMesh(insGeo, gray, Math.max(1, bare.length));
-  bare.forEach((p, i) => { insMesh.setMatrixAt(i, at(p)); p.top = [insMesh, i]; });
-  insMesh.count = bare.length;
   for (const [m, name, reach] of [[polesMesh, 'UtilityPoles', 900], [cansMesh, 'UtilityTransformers', 400], [insMesh, 'UtilityInsulators', 300]]) {
     m.name = name;
     m.instanceMatrix.needsUpdate = true;
-    m.castShadow = m === polesMesh;
+    m.castShadow = m !== insMesh;
     m.userData.cullDistance = reach;
     m.userData.terrain = 'set';
     group.add(m);
@@ -149,7 +255,7 @@ function buildUtilityPoles(group) {
       for (let s = 1; s <= SEG; s++) {
         const u = s / SEG;
         const pt = [A[0] + (B[0] - A[0]) * u, A[1] + (B[1] - A[1]) * u - (sag + slack) * 4 * u * (1 - u), A[2] + (B[2] - A[2]) * u];
-        if (slack) pt[1] = Math.max(pt[1], groundHeight(pt[0], pt[2]) + 0.04);
+        if (slack && s < SEG) pt[1] = Math.max(pt[1], groundHeight(pt[0], pt[2]) + blockLift(pt[0], pt[2], paved) + .025);
         for (const v of [prev, pt]) { list[n++] = v[0]; list[n++] = v[1]; list[n++] = v[2]; }
         prev = pt;
       }
@@ -191,6 +297,7 @@ function buildUtilityPoles(group) {
     cellAttr.set(k, attr);
   }
   for (const sp of spans) sp.attr = cellAttr.get(sp.cell);
+  PERCHES = poles.filter((p) => p.spans).map(perchOf);
   // a pole going over (knockdowns.js hands over its turn about the foot each frame): its spans follow it down
   const fell = (p) => (turn) => {
     p.fallen ??= { turn: new THREE.Matrix4(), over: 0 };
@@ -228,8 +335,10 @@ function buildUtilityPoles(group) {
     return out;
   };
   const obstacles = poles.map((p, i) => ({ x: p[0], z: p[2], r: 0.17, kind: 'utility', height: POLE_H,
-    parts: [polesMesh, i, ...p.top], posed: fell(p), lines: linesOf(p) }));
+    trunk: FOOT_R, yaw: p[3], stem: poleStem, arm: poleArm,
+    parts: p[4] ? [polesMesh, i, insMesh, i, cansMesh, p.can] : [polesMesh, i, insMesh, i],
+    transformer: p[4], posed: fell(p), lines: linesOf(p) }));
   return { poles: poles.length, spans: spans.length, obstacles };
 }
 
-export { buildUtilityPoles };
+export { buildUtilityPoles, polesNear, wiresFrom, wirePoint };

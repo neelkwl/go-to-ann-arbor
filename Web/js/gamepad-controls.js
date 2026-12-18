@@ -174,6 +174,7 @@ class GamepadControls {
   }
 
   reset() {
+    this.hornHeld = false;
     this.revision++;
     this.controller.clearGamepadInput();
     const pad = this.readPad();
@@ -194,6 +195,7 @@ class GamepadControls {
   }
 
   update(dt) {
+    this.hornHeld = false;
     const pad = this.readPad();
     const connected = Boolean(pad);
     const changedPad = pad ? pad.index !== this.padIndex || pad.id !== this.padId : this.connected;
@@ -222,7 +224,7 @@ class GamepadControls {
     const cycleCamera = edge(3), recenter = edge(11), getInOut = edge(2);
     const radio = Number(Boolean(edge(15))) - Number(Boolean(edge(14)));
     // View: the toolbar; B: the horn (a bicycle's bell; on the map B is back); Y on the map: clear the route set with X
-    const menu = edge(8) && !this.viewIsSplit, horn = edge(1), clear = edge(3);
+    const menu = edge(8), horn = edge(1), clear = edge(3);
     // the pad's up: a cruiser's or the ambulance's lights and siren (main.js toggleSiren)
     const siren = edge(12);
     const menuEdges = Array.from({ length: BUTTON_COUNT }, (_, i) => edge(i));
@@ -281,9 +283,11 @@ class GamepadControls {
     if (revision !== this.revision) return;
     if (cycleCamera) this.callbacks.onCycleCamera?.(1);
     if (revision !== this.revision) return;
-    // the right stick's click: in a car with nitrous, held, the nitrous (controllers.js); otherwise the camera recentred
-    const bottle = this.controller.activeMode === 'car' && !!this.controller.entities?.car?.nos;
-    if (recenter && !bottle) this.camera.resetOrbit();
+    // Right stick click is reserved for NOS and BMX tricks on rides that have them.
+    const car = this.controller.activeMode === 'car' && this.controller.entities?.car;
+    const rightAction = car && (car.nos || car.bmx);
+    if (recenter && !rightAction) this.camera.resetOrbit();
+    this.hornHeld = held(1);
     if (horn) this.callbacks.onHorn?.();
     if (siren) this.callbacks.onSiren?.();
     if (radio) this.callbacks.onRadio?.(radio);
@@ -307,11 +311,13 @@ class GamepadControls {
     this.controller.setGamepadInput('backward', burnout ? lt : Math.max(0, -drive));
     this.controller.setGamepadInput('left', Math.max(0, -movement.x));
     this.controller.setGamepadInput('right', Math.max(0, movement.x));
-    // A: jump, the car's handbrake, the bicycle's brake
-    this.controller.setGamepadInput('up', mode === 'person' || mode === 'car' || mode === 'cyclist' ? Number(Boolean(held(0))) : Math.max(0, vertical));
+    // A jumps, hops or wheelies, applies a car's handbrake or brakes the regular bicycle.
+    this.controller.setGamepadInput('up', mode === 'person' || mode === 'dog' || mode === 'car' || mode === 'cyclist' ? Number(Boolean(held(0))) : Math.max(0, vertical));
     // the left stick's click, held: look behind (cameras.js)
     this.controller.setGamepadInput('lookBack', Boolean(held(10)));
-    this.controller.setGamepadInput('boost', bottle && Boolean(held(11)));
+    // The free throttle trigger runs on foot, leaving the right stick
+    // available to look around and recenter while running.
+    this.controller.setGamepadInput('boost', mode === 'person' || mode === 'dog' ? Boolean(held(7)) : !!rightAction && Boolean(held(11)));
     this.controller.setGamepadInput('down', Math.max(0, -vertical));
     // (towing, the pad's up held is the trailer let go at speed (main.js tickTowHold), not the zoom)
     const towing = mode === 'car' && !!(this.controller.entities?.car?.trailer || this.controller.entities?.car?.lifted);

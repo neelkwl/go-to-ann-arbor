@@ -3,6 +3,7 @@ import { abs, attribute, color, dot, float, fract, mix, normalWorld, positionGeo
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { groundHeight } from './terrain.js';
 import { random, log, texture as loadTexture } from '../lamp-game.js';
+import { afterFirstFrame } from './first-frame.js';
 import { roundedBox, roundedRectShape } from './vehicles.js';
 
 // Michigan's other season: road work. A few dozen blocks around town are shut, a Type III "ROAD CLOSED" barricade
@@ -646,11 +647,12 @@ function buildRoadWork(group, closures) {
   // ---- drawing
   // its colour is worked out below from the vertex colours, so the material doesn't multiply them in again
   const mat = new THREE.MeshStandardNodeMaterial({ roughness: 0.7, metalness: 0.05 });
-  // the photographed soil (ambientCG's Ground 054), filled in once it's loaded
+  // the photographed soil (ambientCG's Ground 054), filled in once it's loaded (1.5 MB, asked for once the city is on
+  // screen: first-frame.js)
   const soilMap = new THREE.Texture();
   soilMap.wrapS = soilMap.wrapT = THREE.RepeatWrapping;
   soilMap.colorSpace = THREE.SRGBColorSpace;
-  loadTexture('assets/ambientcg/Ground054_1K-JPG_Color.jpg').then((t) => { soilMap.image = t.image; soilMap.needsUpdate = true; }).catch(() => {});
+  afterFirstFrame().then(() => loadTexture('assets/ambientcg/Ground054_1K-JPG_Color.jpg')).then((t) => { soilMap.image = t.image; soilMap.needsUpdate = true; }).catch(() => {});
   // paint is satin, glass and chrome shine; earth is the soil's grain in its own colour; and everything that works the
   // dig wears it: mud thrown up its lower half, dust on what faces up, the undersides in shade
   const shine = attribute('shine', 'float'), soil = attribute('soil', 'float'), vc = attribute('color', 'vec3');
@@ -832,18 +834,17 @@ function buildRoadWork(group, closures) {
       if (k < 1) v.speed *= 0.5 + 0.5 * k;
     }
   }
-  // Lamp: the work zones' meshes span the town, so the frustum never leaves them out: with `views` (the points the
-  // players see from: main.js), they're hidden while no site, machine or thing knocked loose is within reach of any
+  // Lamp: the work zones' meshes span the town, so the frustum never leaves them out: with `view` (the camera the
+  // player sees from: main.js), they're hidden while no site, machine or thing knocked loose is within reach of it
   let nearCheck = 0, shown = true;
   const REACH = 450;
   const siteCenters = closures.map((e) => [e.sx + e.dx * e.len / 2, e.sz + e.dz * e.len / 2]);
-  function cull(dt, views) {
+  function cull(dt, view) {
     if ((nearCheck -= dt) > 0) return;
     nearCheck = 0.5;
     let near = moving.size > 0;
-    for (const v of views) {
-      const p = v?.position || v;
-      if (!p || near) continue;
+    const p = view.position || view;
+    if (!near) {
       const close = (x, z) => Math.abs(x - p.x) < REACH && Math.abs(z - p.z) < REACH;
       near = siteCenters.some(([x, z]) => close(x, z)) || machines.some((m) => close(m.x, m.z));
     }
@@ -851,8 +852,8 @@ function buildRoadWork(group, closures) {
     shown = near;
     for (const m of drawnMeshes) m.visible = near;
   }
-  function update(dt, ent, mode, cars, buses, views = null) {
-    if (views) cull(dt, views);
+  function update(dt, ent, mode, cars, buses, view = null) {
+    if (view) cull(dt, view);
     const body = ent && bodyOf(ent, mode);
     if (body && Math.abs(ent.speed || 0) > 0.6) {
       ent.speed *= strike(ent.position.x, ent.position.y, ent.position.z, ent.heading, ent.speed, body[0], body[1], 'player');

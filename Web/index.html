@@ -6,17 +6,32 @@
   <title>Go To Ann Arbor</title>
   <link rel="icon" href="data:," />
   <meta name="description" content="A 3D drive, ride, walk and fly around Ann Arbor, Michigan, built from its real streets, buildings, trees and hills. Remixed from Mr.doob's Slop New York." />
-  <!-- Lamp's building blocks for the page (LampAI, LampStore, LampNative), then three.js as Lamp ships it (Web/three) -->
+  <!-- every file the page fetches kept in its resource timings (250 by default; it fetches about 500), so what it
+       fetched before its first frame can be counted (Assets/Tools/first-frame-bytes.mjs) -->
+  <script>performance.setResourceTimingBufferSize && performance.setResourceTimingBufferSize(4000);</script>
+  <!-- Lamp's building blocks for the page (LampAI, LampStore, LampNative). -->
   <!-- Play together: a room's world seed, in place before anything draws a random number (net-seed.js) -->
   <script src="js/net-seed.js"></script>
   <script src="lamp.js"></script>
+  <!-- Page modules resolve the names in the ./ scope. Lamp rewrites live edits
+       to absolute URLs using imports, so map those URLs to the same fork too.
+       A kept renderer and new materials must use one copy of the TSL stack. -->
   <script type="importmap">
     {
       "imports": {
-        "three": "./three-fork/three.webgpu.js",
-        "three/webgpu": "./three-fork/three.webgpu.js",
-        "three/tsl": "./three-fork/three.tsl.js",
+        "three": "./three/three.webgpu.js",
+        "three/webgpu": "./three/three.webgpu.js",
+        "three/tsl": "./three/three.tsl.js",
+        "./three/three.webgpu.js": "./three-fork/three.webgpu.js",
+        "./three/three.tsl.js": "./three-fork/three.tsl.js",
         "three/addons/": "./three/addons/"
+      },
+      "scopes": {
+        "./": {
+          "three": "./three-fork/three.webgpu.js",
+          "three/webgpu": "./three-fork/three.webgpu.js",
+          "three/tsl": "./three-fork/three.tsl.js"
+        }
       }
     }
   </script>
@@ -98,6 +113,7 @@
       <symbol id="i-jump-out" viewBox="0 0 24 24"><path d="M3.5 9.5h8a2 2 0 0 1 2 2v5.5"/><path d="M4.5 13.5h3.5"/><circle cx="18.2" cy="4.5" r="1.8"/><path d="M17.6 7.6l-1.2 4.6M16.4 12.2l-2.6 2.6M16.4 12.2l2.8 2M17.4 9.2l2.8-1M17.4 9.2l-2.6-1.6M3 20.5c1.5-1 3-1 4.5 0s3 1 4.5 0 3-1 4.5 0 3 1 4.5 0"/></symbol>
       <symbol id="i-walk" viewBox="0 0 24 24"><circle cx="13" cy="4.4" r="2"/><path d="M12.3 8.2 10.8 13.8M10.8 13.8 9.2 17.2 7.2 20.5M10.8 13.8l2.4 3 1.6 3.8M12.3 8.6 9.6 10.2l-.8 2.6M12.3 8.6l2.1 2.4 2.4.8"/></symbol>
       <symbol id="i-car" viewBox="0 0 24 24"><path d="m5.2 10.5 1.4-4.1A2.2 2.2 0 0 1 8.7 4.8h6.6a2.2 2.2 0 0 1 2.1 1.6l1.4 4.1"/><rect x="3" y="10.5" width="18" height="6.5" rx="2"/><path d="M6 17v2.6M18 17v2.6M6.6 13.8h1.6M15.8 13.8h1.6"/></symbol>
+      <symbol id="i-wheelie" viewBox="0 0 24 24"><circle cx="5" cy="17.5" r="3.6"/><circle cx="19" cy="10.5" r="3.6"/><path d="m5 17.5 6-3 2-7 6 3M4 11l7 3.5M10 5l3 2.5M17 4l2-2 2 2"/></symbol>
       <symbol id="i-bike" viewBox="0 0 24 24"><circle cx="5.5" cy="16.5" r="3.6"/><circle cx="18.5" cy="16.5" r="3.6"/><path d="M5.5 16.5 9.3 9.6h6.3M11.6 16.5 9.3 9.6M11.6 16.5l4-6.9M5.5 16.5h6.1M15.6 9.6l2.9 6.9M15.6 9.6 14.8 7h2.4M8 8.4h2.8"/></symbol>
       <symbol id="i-heli" viewBox="0 0 24 24"><path d="M3.5 4h15M11 4v3.2"/><path d="M6 12.2a5 5 0 0 1 5-5h1.6a4.4 4.4 0 0 1 4.4 4.4V15H8.8A2.8 2.8 0 0 1 6 12.2z"/><path d="M17 11h4.2M21.2 8.8v4.4M7 19h10.5M9.5 15v4M15 15v4"/></symbol>
       <symbol id="i-kayak" viewBox="0 0 24 24"><path d="M2.5 15.5c3 1.6 6.2 2.2 9.5 2.2s6.5-.6 9.5-2.2c-3-1.4-6.2-2-9.5-2s-6.5.6-9.5 2z"/><path d="M5 5.5 19 20M4 4.5l2.2.4.4 2.2M20 21l-2.2-.4-.4-2.2"/></symbol>
@@ -125,23 +141,205 @@
       <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m20 20-4.6-4.6"/></symbol>
       <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M3.5 16.5a8.5 8.5 0 1 1 17 0"/><path d="M12 16.5l4.2-5.2"/><circle cx="12" cy="16.5" r="1.4"/><path d="M6.4 11.2l1 .8M12 7.5v1.3M17.6 11.2l-1 .8"/></symbol>
       <symbol id="i-horn" viewBox="0 0 24 24"><circle cx="9.5" cy="12" r="6.5"/><circle cx="9.5" cy="12" r="1.8"/><path d="M3 12h4.7M11.3 12H16M9.5 13.8v4.7"/><path d="M18.6 8.6a5 5 0 0 1 0 6.8M21 6.4a8.2 8.2 0 0 1 0 11.2"/></symbol>
+      <symbol id="i-bark" viewBox="0 0 24 24"><path d="m3 20 1-6M7 6c-.6 3.6-.7 8-3.7 8-2.4 0-1.4-7.8 1.8-9 3-1.1 7 .2 7.5 4l3.4.8v1.6a4 4 0 0 1-4 4H9.4L11 20M10 9h.1M18.2 8a5 5 0 0 1 0 6M20.7 5.8a8 8 0 0 1 0 10.4"/></symbol>
+      <symbol id="i-sniff" viewBox="0 0 24 24"><path d="M4.5 13c0-3.3 15-3.3 15 0 0 2.6-5.1 7.5-7.5 7.5S4.5 15.6 4.5 13ZM8.5 14l1.5 1m5.5-1-1.5 1M12 7c-2-2 2-3 0-5M6.5 8c0-2-3-1.5-3-4m14 4c0-2 3-1.5 3-4"/></symbol>
       <symbol id="i-tow" viewBox="0 0 24 24"><path d="M2.5 8h11v7h-11zM13.5 13.5h8M21.5 11.5v4"/><circle cx="8" cy="17" r="2.2"/></symbol>
       <symbol id="i-siren" viewBox="0 0 24 24"><path d="M7 17v-5a5 5 0 0 1 10 0v5"/><path d="M5 17h14v3H5z"/><path d="M12 2.5v2.2M4.2 5.7l1.6 1.6M19.8 5.7l-1.6 1.6M2.5 12h1.8M19.7 12h1.8"/></symbol>
       <symbol id="i-reset" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9"/><path d="M4.5 4.5V9H9"/></symbol>
       <symbol id="i-record" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><circle cx="12" cy="12" r="4.4" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-sled" viewBox="0 0 24 24"><path d="m2 13 14.5 6.2a3.7 3.7 0 0 0 4-6M4 9l12.5 5.3M8 11l-1.7 3.8M14 13.5l-1.7 3.8M15 13.5 19.4 8"/></symbol>
+      <symbol id="i-paw" viewBox="0 0 24 24"><ellipse cx="4" cy="10.2" rx="1.7" ry="2.45" transform="rotate(-21 4 10.2)"/><ellipse cx="9.1" cy="5.9" rx="1.9" ry="2.7" transform="rotate(-9 9.1 5.9)"/><ellipse cx="14.9" cy="5.9" rx="1.9" ry="2.7" transform="rotate(9 14.9 5.9)"/><ellipse cx="20" cy="10.2" rx="1.7" ry="2.45" transform="rotate(21 20 10.2)"/><path d="M12 11c-2.6 0-6.8 4.9-6.8 7.2 0 3.9 4.5 2 6.8 2s6.8 1.9 6.8-2C18.8 15.9 14.6 11 12 11Z"/></symbol>
+      <symbol id="i-hike" viewBox="0 0 24 24"><path d="M12 2.5 6.2 10.4h3.3L4.8 17.2h14.4l-4.7-6.8h3.3L12 2.5zM12 17.2v4.3"/></symbol>
       <symbol id="i-close" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/></symbol>
     </defs>
   </svg>
 
-  <!-- Loading Screen -->
+  <!-- Loading Screen: cycling GTA-style Ann Arbor illustrations -->
   <div id="loading-overlay" role="status" aria-live="polite">
-    <div class="loader">
-      <img class="mta-bullet app-logo loader-bullet" src="img/app-icon.png" alt="" aria-hidden="true">
-      <div class="loader-title">Go To Ann Arbor</div>
-      <div class="loader-track is-indeterminate" aria-hidden="true"><span id="loading-progress" class="loader-fill"></span></div>
-      <div id="loading-status">Loading city code and data...</div>
+    <div id="loading-slides" class="loader-slides" aria-hidden="true"></div>
+    <div class="loader-vignette" aria-hidden="true"></div>
+    <div class="loader-bar">
+      <div class="loader-meta">
+        <div id="loading-status">Loading city code and data...</div>
+        <div class="loader-track is-indeterminate" aria-hidden="true"><span id="loading-progress" class="loader-fill"></span></div>
+      </div>
     </div>
   </div>
+  <script>
+    // Cycle GTA-style Ann Arbor illustrations while the city loads, keeping at most two decoded images
+    // in memory and clearing them completely once the overlay fades out.
+    (() => {
+      const overlay = document.getElementById('loading-overlay');
+      const stage = document.getElementById('loading-slides');
+      const caption = document.getElementById('loading-scene');
+      if (!overlay || !stage || window.lampPreview || overlay.classList.contains('hidden')) return;
+
+      const slides = [
+        { src: 'img/loading/main-street.jpg', label: 'Main Street · Downtown', pos: '58% 60%' },
+        { src: 'img/loading/road-work.jpg', label: 'Road Work · Downtown', pos: '50% 56%' },
+        { src: 'img/loading/big-house.jpg', label: 'The Big House · Michigan Stadium', pos: '50% 45%' },
+        { src: 'img/loading/parachute-jump.jpg', label: 'Parachute Jump · Over Ann Arbor', pos: '46% 48%' },
+        { src: 'img/loading/hook-game.jpg', label: 'Hook Game · West Liberty', pos: '54% 52%' },
+        { src: 'img/loading/boat-launch.jpg', label: 'Boat Launch · Huron River', pos: '52% 56%' },
+        { src: 'img/loading/dog-walk.jpg', label: 'Dog Walk · Downtown', pos: '56% 56%' },
+        { src: 'img/loading/diag-scooter.jpg', label: 'The Diag & Burton Tower · Central Campus', pos: '50% 52%' },
+        { src: 'img/loading/arb-buggy.jpg', label: 'Nichols Arboretum · The Arb', pos: '50% 54%' },
+        { src: 'img/loading/argo-cascades.jpg', label: 'Argo Cascades · Huron River', pos: '44% 54%' },
+        { src: 'img/loading/gallup-fishing.jpg', label: 'Gallup Park · Huron River', pos: '52% 52%' },
+        { src: 'img/loading/rollback-stunt.jpg', label: 'Rollback Ramp · Old West Side', pos: '48% 50%' },
+        { src: 'img/loading/train-cab.jpg', label: 'Train Cab · Huron River Line', pos: '56% 52%' },
+        { src: 'img/loading/city-bus.jpg', label: 'Transit Bus · Downtown', pos: '56% 54%' },
+        { src: 'img/loading/kerrytown-plow.jpg', label: 'Snow Day · Kerrytown', pos: '46% 52%' },
+        { src: 'img/loading/downtown-theater.jpg', label: 'Rainy Night · Liberty & State', pos: '54% 54%' },
+        { src: 'img/loading/huron-hills-golf.jpg', label: 'Huron Hills Golf Course', pos: '44% 50%' },
+        { src: 'img/loading/dog-ride.jpg', label: 'Shotgun Jump · Ann Arbor', pos: '48% 42%' },
+        { src: 'img/loading/park-swing.jpg', label: 'Park Swing · Ann Arbor', pos: '54% 50%' },
+        { src: 'img/loading/sidewalk-cafe.jpg', label: 'Sidewalk Cafe · Main Street', pos: '52% 56%' },
+        { src: 'img/loading/river-tubing.jpg', label: 'River Tubing · Huron River', pos: '46% 56%' },
+        { src: 'img/loading/airport-takeoff.jpg', label: 'Ann Arbor Municipal Airport', pos: '52% 48%' }
+      ];
+      // One shuffled deck kept across loads, so every picture is seen once before any comes round again. Each load
+      // deals the next four (a slow load shows those four round and round: over a slow connection a long load fetched
+      // a new picture, about 200 KB, every six seconds alongside the city's own files; these four come from the
+      // browser's cache again). A spent deck is shuffled anew, with the last four kept out of the next deal's start.
+      const DEAL = 4, DECK_KEY = 'loadingDeck';
+      const shuffled = (list) => {
+        for (let i = list.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [list[i], list[j]] = [list[j], list[i]];
+        }
+        return list;
+      };
+      const names = slides.map((s) => s.src);
+      const stored = (key) => {
+        try { const v = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+      };
+      let deck = stored(DECK_KEY).filter((src, i, all) => names.includes(src) && all.indexOf(src) === i);
+      const last = stored(DECK_KEY + 'Last');
+      const dealt = [];
+      while (dealt.length < Math.min(DEAL, names.length)) {
+        if (!deck.length) {
+          const unseen = names.filter((src) => !dealt.includes(src));
+          const recent = (src) => last.includes(src);
+          deck = shuffled(unseen.filter((src) => !recent(src))).concat(shuffled(unseen.filter(recent)));
+        }
+        dealt.push(deck.shift());
+      }
+      try {
+        localStorage.setItem(DECK_KEY, JSON.stringify(deck));
+        localStorage.setItem(DECK_KEY + 'Last', JSON.stringify(dealt));
+      } catch {}
+      slides.splice(0, slides.length, ...dealt.map((src) => slides.find((s) => s.src === src)));
+
+      const slots = [0, 1].map(() => {
+        const img = document.createElement('img');
+        img.className = 'loader-slide';
+        img.alt = '';
+        img.decoding = 'async';
+        stage.appendChild(img);
+        return img;
+      });
+
+      const HOLD_MS = 6200;
+      let index = -1;
+      let activeSlot = 1;
+      let timer = 0;
+      let preloadTimer = 0;
+      let cleanupTimer = 0;
+      let preloader = null;
+      let stopped = false;
+      let lastAdvance = 0;
+
+      const preloadNext = (nextIndex) => {
+        if (stopped) return;
+        const next = slides[nextIndex];
+        if (!next) return;
+        if (!preloader) preloader = new Image();
+        preloader.decoding = 'async';
+        preloader.src = next.src;
+      };
+
+      const show = (nextIndex) => {
+        if (stopped) return;
+        clearTimeout(timer);
+        clearTimeout(preloadTimer);
+        const slide = slides[nextIndex];
+        const prevSlot = activeSlot;
+        const nextSlot = 1 - activeSlot;
+        const incoming = slots[nextSlot];
+        const outgoing = slots[prevSlot];
+        let revealed = false;
+
+        const reveal = () => {
+          if (stopped || revealed) return;
+          revealed = true;
+          incoming.onload = incoming.onerror = null;
+          activeSlot = nextSlot;
+          index = nextIndex;
+          lastAdvance = performance.now();
+          incoming.style.objectPosition = slide.pos;
+          incoming.className = `loader-slide kb-${nextIndex % 4}`;
+          // Force style flush so the Ken Burns animation starts cleanly from frame 0
+          void incoming.offsetWidth;
+          incoming.classList.add('is-active');
+          outgoing.classList.remove('is-active');
+          if (caption) {
+            caption.classList.remove('is-visible');
+            void caption.offsetWidth;
+            caption.textContent = slide.label;
+            caption.classList.add('is-visible');
+          }
+          clearTimeout(timer);
+          timer = setTimeout(() => show((index + 1) % slides.length), HOLD_MS);
+          // Warm only the single upcoming image shortly before the next crossfade
+          clearTimeout(preloadTimer);
+          preloadTimer = setTimeout(() => preloadNext((nextIndex + 1) % slides.length), 1200);
+        };
+
+        incoming.onload = reveal;
+        incoming.onerror = () => {
+          if (stopped || revealed) return;
+          incoming.onload = incoming.onerror = null;
+          clearTimeout(timer);
+          timer = setTimeout(() => show((nextIndex + 1) % slides.length), 1500);
+        };
+        incoming.src = slide.src;
+        if (incoming.complete && incoming.naturalWidth > 0) reveal();
+      };
+
+      const onTap = () => {
+        if (stopped || performance.now() - lastAdvance < 500) return;
+        show((index + 1) % slides.length);
+      };
+      overlay.addEventListener('click', onTap);
+
+      const releaseImages = () => {
+        if (preloader) { preloader.src = ''; preloader = null; }
+        for (const img of slots) {
+          img.onload = img.onerror = null;
+          img.removeAttribute('src');
+          img.src = '';
+        }
+        stage.replaceChildren();
+      };
+
+      window.stopLoadingSlides = (immediate = false) => {
+        if (stopped) {
+          if (immediate) { clearTimeout(cleanupTimer); releaseImages(); }
+          return;
+        }
+        stopped = true;
+        clearTimeout(timer);
+        clearTimeout(preloadTimer);
+        clearTimeout(cleanupTimer);
+        overlay.removeEventListener('click', onTap);
+        if (immediate) releaseImages();
+        else cleanupTimer = setTimeout(releaseImages, 750);
+      };
+
+      show(0);
+    })();
+  </script>
 
   <!-- 3D WebGPU Viewport Container -->
   <main id="canvas-container" aria-label="3D Interactive Go To Ann Arbor Viewport"></main>
@@ -244,7 +442,6 @@
     <button id="tp-crisler" class="pop-item tp-btn" data-teleport="crisler" type="button"><span class="pop-name">Crisler Center</span><span class="pop-sub">E Stadium Blvd · Athletic Campus</span></button>
     <button id="tp-yost" class="pop-item tp-btn" data-teleport="yost" type="button"><span class="pop-name">Yost Ice Arena</span><span class="pop-sub">E Stadium Blvd · Athletic Campus</span></button>
     <div class="pop-title">Parks & River</div>
-    <button id="tp-arb" class="pop-item tp-btn" data-teleport="arb" type="button"><span class="pop-name">Nichols Arboretum</span><span class="pop-sub">Geddes Ave · Huron River</span></button>
     <button id="tp-gallup" class="pop-item tp-btn" data-teleport="gallup" type="button"><span class="pop-name">Gallup Park</span><span class="pop-sub">Canoe livery · Fuller Rd</span></button>
     <button id="tp-cascades" class="pop-item tp-btn" data-teleport="cascades" type="button"><span class="pop-name">Argo Cascades</span><span class="pop-sub">Huron River · Argo Dam</span></button>
     <button id="tp-b2b" class="pop-item tp-btn" data-teleport="b2b" type="button"><span class="pop-name">Border to Border Trail</span><span class="pop-sub">By bike · Gallup Park</span></button>
@@ -256,11 +453,35 @@
     <button id="tp-buhr" class="pop-item tp-btn" data-teleport="buhr" type="button"><span class="pop-name">Buhr Park</span><span class="pop-sub">Packard St · Southeast</span></button>
     <button id="tp-countyfarm" class="pop-item tp-btn" data-teleport="countyfarm" type="button"><span class="pop-name">County Farm Park</span><span class="pop-sub">Platt Rd · Southeast</span></button>
     <button id="tp-leslie" class="pop-item tp-btn" data-teleport="leslie" type="button"><span class="pop-name">Leslie Park</span><span class="pop-sub">Traver Rd · North side</span></button>
+    <div id="sled-destinations" hidden>
+      <div class="pop-title pop-title-icon"><svg class="icon" aria-hidden="true"><use href="#i-sled"/></svg>Sledding</div>
+      <button id="tp-sled-hunt" class="pop-item tp-btn" data-teleport="sled-hunt" type="button"><span class="pop-name">Hunt Park</span><span class="pop-sub">Skyline view</span></button>
+      <button id="tp-sled-wurster" class="pop-item tp-btn" data-teleport="sled-wurster" type="button"><span class="pop-name">Wurster Park</span><span class="pop-sub">Old West Side</span></button>
+      <button id="tp-sled-sugarbush" class="pop-item tp-btn" data-teleport="sled-sugarbush" type="button"><span class="pop-name">Sugarbush Park</span><span class="pop-sub">Bunny hill</span></button>
+      <button id="tp-sled-buhr" class="pop-item tp-btn" data-teleport="sled-buhr" type="button"><span class="pop-name">Buhr Park</span><span class="pop-sub">Gentle slope</span></button>
+      <button id="tp-sled-vets" class="pop-item tp-btn" data-teleport="sled-vets" type="button"><span class="pop-name">Veterans Memorial Park</span><span class="pop-sub">Steeper hill</span></button>
+      <button id="tp-sled-leslie" class="pop-item tp-btn" data-teleport="sled-leslie" type="button"><span class="pop-name">Leslie Park</span><span class="pop-sub">Rolling hills</span></button>
+      <button id="tp-sled-huron" class="pop-item tp-btn" data-teleport="sled-huron" type="button"><span class="pop-name">Huron Hills</span><span class="pop-sub">Long downhill</span></button>
+    </div>
+    <div id="golf-destinations">
     <div class="pop-title">Golf</div>
     <button id="tp-golf-huron-hills-golf-course" class="pop-item tp-btn" data-teleport="golf-huron-hills-golf-course" type="button"><span class="pop-name">Huron Hills</span><span class="pop-sub">E Huron River Dr · 18 holes</span></button>
     <button id="tp-golf-leslie-park-golf-course" class="pop-item tp-btn" data-teleport="golf-leslie-park-golf-course" type="button"><span class="pop-name">Leslie Park</span><span class="pop-sub">Traver Rd · 18 holes</span></button>
     <button id="tp-golf-university-of-michigan-golf-course" class="pop-item tp-btn" data-teleport="golf-university-of-michigan-golf-course" type="button"><span class="pop-name">U-M Golf Course</span><span class="pop-sub">S Main St · 18 holes</span></button>
     <button id="tp-golf-georgetown-country-club" class="pop-item tp-btn" data-teleport="golf-georgetown-country-club" type="button"><span class="pop-name">Georgetown Country Club</span><span class="pop-sub">Southeast · 9 holes</span></button>
+    </div>
+    <div class="pop-title pop-title-icon"><svg class="icon" aria-hidden="true"><use href="#i-paw"/></svg>Dog Parks</div>
+    <button id="tp-olson-dogs" class="pop-item tp-btn" data-teleport="olson-dogs" type="button"><span class="pop-name">Olson Park Dog Park</span><span class="pop-sub">Dhu Varren Rd · North side</span></button>
+    <button id="tp-swift-dogs" class="pop-item tp-btn" data-teleport="swift-dogs" type="button"><span class="pop-name">Swift Run Dog Park</span><span class="pop-sub">Platt &amp; Ellsworth · Southeast</span></button>
+    <button id="tp-broadway-dogs" class="pop-item tp-btn" data-teleport="broadway-dogs" type="button"><span class="pop-name">Broadway Park Dog Park</span><span class="pop-sub">Broadway &amp; Huron River · Lower Town</span></button>
+    <!-- the nature areas' trailheads, arrived at on foot facing along the trail, a trail buggy parked just ahead (city-config.js HIKES) -->
+    <div class="pop-title pop-title-icon"><svg class="icon" aria-hidden="true"><use href="#i-hike"/></svg>Hikes</div>
+    <button id="tp-arb" class="pop-item tp-btn" data-teleport="arb" type="button"><span class="pop-name">Nichols Arboretum</span><span class="pop-sub">Geddes Ave · Huron River</span></button>
+    <button id="tp-birdhills" class="pop-item tp-btn" data-teleport="birdhills" type="button"><span class="pop-name">Bird Hills Nature Area</span><span class="pop-sub">Newport Rd · Northwest</span></button>
+    <button id="tp-barton" class="pop-item tp-btn" data-teleport="barton" type="button"><span class="pop-name">Barton Nature Area</span><span class="pop-sub">Huron River Dr · Barton Pond</span></button>
+    <button id="tp-olson" class="pop-item tp-btn" data-teleport="olson" type="button"><span class="pop-name">Olson Park</span><span class="pop-sub">Dhu Varren Rd · North side</span></button>
+    <button id="tp-eberwhite" class="pop-item tp-btn" data-teleport="eberwhite" type="button"><span class="pop-name">Eberwhite Woods</span><span class="pop-sub">W Liberty St · West side</span></button>
+    <button id="tp-pioneerwoods" class="pop-item tp-btn" data-teleport="pioneerwoods" type="button"><span class="pop-name">Pioneer Woods</span><span class="pop-sub">S Seventh St · South side</span></button>
     <div class="pop-title">Around Town</div>
     <button id="tp-amtrak" class="pop-item tp-btn" data-teleport="amtrak" type="button"><span class="pop-name">Amtrak Station</span><span class="pop-sub">Depot St · Lower Town</span></button>
     <button id="tp-gandy" class="pop-item tp-btn" data-teleport="gandy" type="button"><span class="pop-name">The Gandy Dancer</span><span class="pop-sub">Depot St · Old Michigan Central depot</span></button>
@@ -270,6 +491,10 @@
     <button id="tp-briarwood" class="pop-item tp-btn" data-teleport="briarwood" type="button"><span class="pop-name">Briarwood Mall</span><span class="pop-sub">Eisenhower Pkwy · South side</span></button>
     <button id="tp-arborhills" class="pop-item tp-btn" data-teleport="arborhills" type="button"><span class="pop-name">Arbor Hills</span><span class="pop-sub">Washtenaw Ave · East side</span></button>
     <button id="tp-airport" class="pop-item tp-btn" data-teleport="airport" type="button"><span class="pop-name">Ann Arbor Airport</span><span class="pop-sub">S State St · Helicopters</span></button>
+    <!-- places to walk into, arrived at on foot outside the door (main.js: the walk-ins of more-landmarks.js) -->
+    <div class="pop-title">Hangouts</div>
+    <button id="tp-in-dairy" class="pop-item tp-btn" data-hangout="Dairy" type="button"><span class="pop-name">Washtenaw Dairy</span><span class="pop-sub">S Ashley St · Ice cream &amp; donuts</span></button>
+    <button id="tp-in-liberty" class="pop-item tp-btn" data-hangout="Liberty" type="button"><span class="pop-name">Argus Farm Stop</span><span class="pop-sub">W Liberty St · Market &amp; café</span></button>
   </div>
 
   <!-- Bottom-Left: Live GPS Radar Minimap -->
@@ -302,6 +527,9 @@
       <button id="mode-kayak" class="mode-btn" data-mode="kayak" type="button" title="Kayak [5]">
         <svg class="icon" aria-hidden="true"><use href="#i-kayak"/></svg><span class="mode-label">Paddle</span><kbd data-key="Digit5">5</kbd>
       </button>
+      <button id="mode-dog" class="mode-btn" data-mode="dog" type="button" title="Dog [6]" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-paw"/></svg><span class="mode-label">Dog</span><kbd data-key="Digit6">6</kbd>
+      </button>
       <kbd class="pad-only" data-pad="RB" aria-hidden="true"></kbd>
     </nav>
     <!-- On a touch screen: one bar of three choosers (how you travel, the view, the music), each opening its list -->
@@ -328,16 +556,20 @@
         </div>
         <div class="gauge-speed"><span id="hud-speed">0</span><span class="gauge-unit">mph</span><span id="hud-limit" class="limit-sign" hidden aria-label="Speed limit"><span class="limit-words">Speed<br>Limit</span><span id="hud-limit-mph">25</span></span></div>
         <div class="gauge-meter" aria-hidden="true"><span id="hud-speed-meter"></span></div>
-        <div id="hud-nos" class="gauge-nos" hidden aria-label="Nitrous left"><span class="gauge-nos-label">NOS <kbd data-key="ShiftLeft" data-pad="RSTICK">Shift</kbd></span><span class="gauge-nos-bottle"><span id="hud-nos-fill"></span></span></div>
+        <div id="hud-nos" class="gauge-nos" hidden>
+          <span class="gauge-nos-label" id="hud-bottle">NOS <kbd data-key="ShiftLeft" data-pad="RSTICK">Shift</kbd></span>
+          <span class="gauge-nos-label" id="hud-stamina"><span id="hud-effort">STAMINA</span> <kbd data-key="ShiftLeft" data-pad="RT">Shift</kbd></span>
+          <span class="gauge-nos-bottle"><span id="hud-nos-fill"></span></span>
+        </div>
       </div>
       <div id="camera-switch" class="camera-switch">
-        <button id="cam-prev" class="icon-btn" type="button" title="Previous camera" aria-label="Previous camera">
+        <button id="cam-prev" class="icon-btn" type="button" title="Previous follow camera [Shift+V]" aria-label="Previous camera">
           <svg class="icon" aria-hidden="true"><use href="#i-chevron-left"/></svg>
         </button>
-        <button id="cam-menu-btn" class="camera-current" type="button" popovertarget="camera-popover" title="All cameras [V cycles]">
+        <button id="cam-menu-btn" class="camera-current" type="button" popovertarget="camera-popover" title="All cameras [V cycles follow views]">
           <svg class="icon" aria-hidden="true"><use href="#i-camera"/></svg><span id="hud-active-camera">3rd-Person Chase</span><kbd data-key="KeyV" data-pad="Y">V</kbd>
         </button>
-        <button id="cam-next" class="icon-btn" type="button" title="Next camera [V]" aria-label="Next camera">
+        <button id="cam-next" class="icon-btn" type="button" title="Next follow camera [V]" aria-label="Next camera">
           <svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg>
         </button>
       </div>
@@ -366,6 +598,7 @@
       </div>
     </div>
     <div class="touch-actions" role="group" aria-label="Hold to perform an action">
+      <button class="touch-action" data-touch-action="boost" type="button" aria-label="NOS" aria-pressed="false" hidden>NOS</button>
       <button class="touch-action" data-touch-action="up" type="button" aria-label="Jump" aria-pressed="false" hidden>
         <svg class="icon" data-touch-icon="up" aria-hidden="true"><use href="#i-jump"/></svg>
       </button>
@@ -373,13 +606,13 @@
         <svg class="icon" data-touch-icon="down" aria-hidden="true"><use href="#i-descend"/></svg>
       </button>
       <button class="touch-action" data-touch-tap="horn" type="button" aria-label="Horn" hidden>
-        <svg class="icon" aria-hidden="true"><use href="#i-horn"/></svg>
+        <svg class="icon" data-touch-icon="horn" aria-hidden="true"><use href="#i-horn"/></svg>
       </button>
       <button class="touch-action" data-touch-tap="siren" type="button" aria-label="Siren" aria-pressed="false" hidden>
         <svg class="icon" aria-hidden="true"><use href="#i-siren"/></svg>
       </button>
       <button class="touch-action" data-touch-tap="tow" type="button" aria-label="Unhitch trailer" hidden>
-        <svg class="icon" aria-hidden="true"><use href="#i-tow"/></svg>
+        <svg class="icon" data-touch-icon="tow" aria-hidden="true"><use href="#i-tow"/></svg>
       </button>
       <button class="touch-action" data-touch-tap="getinout" type="button" aria-label="Get in" hidden>
         <svg class="icon" data-touch-icon="getinout" aria-hidden="true"><use href="#i-get-in"/></svg>
@@ -395,14 +628,14 @@
     <button class="pop-item pop-mode" data-mode="cyclist" type="button"><svg class="icon" aria-hidden="true"><use href="#i-bike"/></svg><span class="pop-name">Cycle</span></button>
     <button class="pop-item pop-mode" data-mode="helicopter" type="button"><svg class="icon" aria-hidden="true"><use href="#i-heli"/></svg><span class="pop-name">Fly</span></button>
     <button class="pop-item pop-mode" data-mode="kayak" type="button"><svg class="icon" aria-hidden="true"><use href="#i-kayak"/></svg><span class="pop-name">Paddle</span></button>
+    <button class="pop-item pop-mode" data-mode="dog" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-paw"/></svg><span class="pop-name">Dog</span></button>
   </div>
   <div id="radio-popover" class="popover" popover data-side="above" aria-label="Radio stations"></div>
 
-  <!-- All Cameras: 3 Follow Cameras + 7 Ann Arbor Vantage Cameras + Auto-Director Drone -->
+  <!-- All Cameras: 2 Follow Cameras + 7 Ann Arbor Vantage Cameras + Auto-Director Drone -->
   <div id="camera-popover" class="popover" popover data-side="above" data-anchor="hud-cluster" data-align="hud-cluster" aria-label="Multiple Camera Angles">
     <div class="pop-title">Follow</div>
     <button id="cam-chase" class="pop-item cam-btn active" data-camera="chase" type="button"><span class="pop-name">3rd-Person Chase</span><kbd data-key="Digit6">6</kbd></button>
-    <button id="cam-action" class="pop-item cam-btn" data-camera="action" type="button"><span class="pop-name">Low-Angle Action</span><kbd data-key="Digit7">7</kbd></button>
     <button id="cam-pov" class="pop-item cam-btn" data-camera="pov" type="button"><span class="pop-name">First-Person / Cockpit</span><kbd data-key="Digit8">8</kbd></button>
     <div class="pop-title">Scenic</div>
     <button id="cam-diag" class="pop-item cam-btn" data-camera="diag" type="button"><span class="pop-name">The Diag</span></button>
@@ -423,7 +656,7 @@
 
     <div class="fullmap-header">
       <div class="panel fullmap-title">
-        <img class="mta-bullet app-logo" src="img/app-icon.png" alt="" aria-hidden="true">
+        <img class="mta-bullet app-logo" src="img/app-logo.png" alt="" aria-hidden="true">
         <div>
           <h2>Ann Arbor Street Atlas</h2>
           <p id="fullmap-player-info" class="fullmap-subtitle"></p>
@@ -470,6 +703,9 @@
     <div class="panel fullmap-legend">
       <span class="legend-item"><span class="legend-swatch player-swatch"></span>You</span>
       <span class="legend-item"><span class="legend-swatch landmark-swatch"></span>Landmark</span>
+      <span class="legend-item"><svg class="icon hike-swatch" aria-hidden="true"><use href="#i-paw"/></svg>Dog parks</span>
+      <span class="legend-item"><svg class="icon hike-swatch" aria-hidden="true"><use href="#i-hike"/></svg>Hikes</span>
+      <span id="sled-legend" class="legend-item" hidden><svg class="icon sled-swatch" aria-hidden="true"><use href="#i-sled"/></svg>Sledding</span>
       <span class="legend-item"><span class="legend-swatch gps-swatch"></span>GPS route</span>
       <span class="legend-item"><span class="legend-swatch bridge-swatch"></span>Freeway</span>
       <span id="fullmap-counts" class="legend-counts"></span>

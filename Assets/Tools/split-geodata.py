@@ -7,9 +7,12 @@
 #   Web/data/woods.bin.gz            the woods', parks' and yards' trees: x, z as Float32 and their kind (WDS1)
 #   Web/data/curb-cuts.bin.gz        where each driveway meets the curb: x, z, the way to the street and its width (CUT1)
 # YRD1: 'YRD1', then uint32 n, rings, points; uint32 ids[n] (a driveway's place in the city's list, a lawn's 1000000 +
-# its place), kinds[n] (0 driveway, 1 lawn), rings of each[n], points of each ring[rings]; float32 x, z of every point.
+# its place), kinds[n] (0 driveway, 1 lawn; 2 to 5 a driveway cut from a bigger paving, keeping its look: blacktop,
+# concrete, pavers, the Diag's stone), rings of each[n], points of each ring[rings]; float32 x, z of every point.
 # Usage: python3 Assets/Tools/split-geodata.py
 import gzip, hashlib, json, math, os, struct, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from packed_data import pack  # (pack-map-data.mjs)
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
 JS = os.path.join(ROOT, 'Web', 'js', 'city-geodata.js')
@@ -28,8 +31,10 @@ def write(path, data):
 
 # the yards, by square
 tiles = {}
-for kind, key, base in ((0, 'driveways', 0), (1, 'lawns', 1000000)):
+looks = {int(k): v for k, v in GEO.pop('drivewayLooks', {}).items()}
+for kind0, key, base in ((0, 'driveways', 0), (1, 'lawns', 1000000)):
     for i, rings in enumerate(GEO.pop(key)):
+        kind = looks.get(i, kind0) if kind0 == 0 else kind0
         xs = [v for r in rings for v in r[0::2]]; zs = [v for r in rings for v in r[1::2]]
         for tx in range(math.floor(min(xs) / TILE), math.floor(max(xs) / TILE) + 1):
             for tz in range(math.floor(min(zs) / TILE), math.floor(max(zs) / TILE) + 1):
@@ -65,3 +70,6 @@ with open(JS, 'w') as f:
     json.dump(GEO, f, separators=(',', ':'))
     f.write(';\n')
 print(f'{len(tiles)} yard squares, {n} trees, {len(C) // 5} curb cuts; geodata now {os.path.getsize(JS) // 1024} KB')
+
+# the yards and woods packed for the game's download, and the ground's files if a builder left them plain (pack-map-data.mjs)
+pack()

@@ -10,7 +10,7 @@
 // Holes: Huron Hills' from golf-holes.js, every other course's from golf-courses.js (OpenStreetMap's numbered holes,
 // each tee to its green as mapped), the tee and pin snapped to the mapped tee box and green nearest each end.
 import * as THREE from 'three/webgpu';
-import { phoneCanvas } from './device-tier.js';
+import { phoneCanvas, uploadOnce } from './device-tier.js';
 import { attribute, float } from 'three/tsl';
 import { hot, log, random, rumble, sound, save, load } from '../lamp-game.js';
 import { setupSceneCulling } from './scene-culling.js';
@@ -342,7 +342,7 @@ export class GolfPlay {
       c.font = '700 44px system-ui, sans-serif'; c.fillText(big, x0 + CW / 2, y0 + 56, CW - 30);
       c.font = '600 24px system-ui, sans-serif'; c.fillText(small, x0 + CW / 2, y0 + 100, CW - 30);
     });
-    const tex = new THREE.CanvasTexture(phoneCanvas(canvas)); // (half its size on a phone)
+    const tex = uploadOnce(new THREE.CanvasTexture(phoneCanvas(canvas))); // (half its size on a phone)
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 4;
     // a face on the back of each board, toward the way players come up to the tee
@@ -743,10 +743,9 @@ export class GolfPlay {
     }, { capture: true, signal: this.listening.signal });
   }
 
-  // player one's view on the screen: the whole canvas, or its left half in split screen
+  // the player's view on the screen: the whole canvas
   view() {
-    const r = this.cameraSystem.domElement.getBoundingClientRect();
-    return document.body.classList.contains('split') ? { left: r.left, top: r.top, width: r.width / 2, height: r.height } : r;
+    return this.cameraSystem.domElement.getBoundingClientRect();
   }
 
   // where the pointer is on the ground at the ball's height, and how far it's been pulled from where it was pressed
@@ -857,9 +856,6 @@ export class GolfPlay {
       else if ((o.wait -= dt) <= 0) { this.next(); if (this.on !== o) return; }
     }
     this.line.classList.remove('swinging');
-    // the golf words under player one's view: the middle of its half in split screen, not on the divider
-    const mid = document.body.classList.contains('split') ? '25%' : '';
-    if (this.line.style.left !== mid) this.line.style.left = mid;
     // the ball, kept a few pixels across however far the camera is
     this.ball.position.set(b.x, b.y, b.z);
     const cd = this.cameraSystem.camera.position.distanceTo(this.ball.position);

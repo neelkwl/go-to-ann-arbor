@@ -1,6 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { riverDepth, waterLevel } from './terrain.js';
 import { random } from '../lamp-game.js';
+import { createPuffMaterial, transparentEffectMRT } from './tsl-materials.js';
 import { float, vec3, uv, time, sin, positionLocal, normalView, positionViewDirection, dot, abs, smoothstep, clamp, attribute, uniform, mx_noise_float } from 'three/tsl';
 
 // The player's car, sport bike or bicycle meeting the river (main.js): going in, a crown of water thrown up and out
@@ -25,14 +26,10 @@ function createWaterSplash(scene) {
   const drops = new THREE.InstancedMesh(new THREE.CylinderGeometry(1, 1, 1, 5, 1), dropMat, MAX_DROPS);
   drops.frustumCulled = false;
   drops.count = 0;
+  drops.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
   // spray: soft puffs facing the camera
-  const mistMat = new THREE.MeshStandardNodeMaterial({ color: 0xf0f5f8, roughness: 1, metalness: 0, transparent: true, depthWrite: false });
-  {
-    const d = uv().sub(0.5).length().mul(2);
-    mistMat.opacityNode = smoothstep(1, 0, d).pow(2).mul(attribute('fade', 'float')).mul(0.3);
-    mistMat.emissive = new THREE.Color(0x181c1f);
-  }
+  const mistMat = createPuffMaterial(0xf0f5f8, 0x181c1f, 2, 0.3);
   const mistGeo = new THREE.PlaneGeometry(1, 1);
   const mistFade = new THREE.InstancedBufferAttribute(new Float32Array(MAX_MIST), 1);
   mistFade.setUsage(THREE.DynamicDrawUsage);
@@ -60,6 +57,9 @@ function createWaterSplash(scene) {
   rings.frustumCulled = false;
   rings.count = 0;
   rings.renderOrder = 2;
+  // (see-through, so none of it writes the normals the ambient occlusion reads: a ring's clear corners showed as a
+  // pale square on the water round whoever made it)
+  for (const m of [dropMat, mistMat, ringMat]) m.mrtNode = transparentEffectMRT;
   group.add(drops, mist, rings);
 
   // the crown: a glassy sheet of water thrown up in a ring around where it went in, flaring out as it rises and
@@ -69,6 +69,7 @@ function createWaterSplash(scene) {
     const fadeU = uniform(0), seedU = uniform(0);
     const mat = new THREE.MeshStandardNodeMaterial({ color: 0xdce8ef, roughness: 0.04, metalness: 0, transparent: true,
       depthWrite: false, side: THREE.DoubleSide });
+    mat.mrtNode = transparentEffectMRT;
     const y = uv().y, ang = uv().x.mul(Math.PI * 2);
     const flare = float(1).add(y.mul(y).mul(0.9));
     mat.positionNode = vec3(positionLocal.x.mul(flare), positionLocal.y, positionLocal.z.mul(flare));
@@ -94,7 +95,7 @@ function createWaterSplash(scene) {
   let dropCursor = 0, mistCursor = 0, ringCursor = 0, live = false; // live: something is in the air, so update runs
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), sc = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0), dir = new THREE.Vector3(), flat = new THREE.Quaternion();
-  const drop = () => { live = true; const d = D[dropCursor]; dropCursor = (dropCursor + 1) % MAX_DROPS; return d; };
+  const drop = () => { live = true; const d = D[dropCursor]; d.streak = .04; dropCursor = (dropCursor + 1) % MAX_DROPS; return d; };
   const puff = (x, y, z, r, life, vx = 0, vy = 0.3, vz = 0) => {
     live = true;
     const s = M[mistCursor]; mistCursor = (mistCursor + 1) % MAX_MIST;
@@ -103,7 +104,8 @@ function createWaterSplash(scene) {
   const ring = (x, y, z, r, grow, life, a = 1) => {
     live = true;
     const g = R[ringCursor]; ringCursor = (ringCursor + 1) % MAX_RINGS;
-    Object.assign(g, { x, y: y + 0.03, z, r, grow, life, age: 0, a });
+    g.x = x; g.y = y+.03; g.z = z; g.r = r;
+    g.grow = grow; g.life = life; g.age = 0; g.a = a;
   };
 
   // going in: v the vehicle's velocity, size its half width (bike about 0.4, car about 1)
@@ -210,6 +212,99 @@ function createWaterSplash(scene) {
     if (!dry) ring(x, level, z, 0.5, 0.8 + s, 2.2, 0.5 + 0.3 * Math.min(1, s));
   }
 
+  // Sample both blade tips in world space. With a little hysteresis,
+  // each crossing sheds a fan, then a rapidly dwindling line of drops
+  // leaving the lifted blade. Use the same pool as the rapids.
+  const tips = Array.from({ length: 2 }, () => ({
+    last: new THREE.Vector3(), ready: false, wet: false, film: 0, carry: 0
+  }));
+  const tip = new THREE.Vector3(), speed = new THREE.Vector3();
+  let seed = 7948;
+  const toss = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296);
+  // Wake at the shoulders, then a travelling fan of fine droplets from
+  // nose to tail as the dog shakes. Use the paddle pool even on phones.
+  let ringIn = 0, sprayCarry = 0, paddling = false;
+  function dogSplash(pet, dt) {
+    if (!pet || (!pet.swim && pet.shake <= 0)) {
+      paddling = false;
+      ringIn = sprayCarry = 0;
+      return;
+    }
+    const swim = pet.swim, p = pet.position;
+    const scale = pet.rig.breed.scale, speed = Math.abs(pet.speed);
+    const sn = Math.sin(pet.heading), cs = Math.cos(pet.heading);
+    if (swim && (ringIn -= dt) <= 0) {
+      ringIn = .26 - Math.min(.145,speed*.028);
+      ring(p.x,p.y,p.z,.19*scale,(paddling ? .46 : 1.16)*scale,.89,.22);
+    }
+    const shake = Math.sin(Math.PI*pet.shake);
+    if (swim && !paddling) sprayCarry += 24*scale;
+    paddling = swim;
+    sprayCarry += dt*scale*(swim ? 24+speed*7 : shake*318);
+    while (sprayCarry >= 1) {
+      sprayCarry--;
+      const d = drop(), along = (swim ? .18 + toss()*.12 : .42-toss()*.78)*scale;
+      const side = (toss() > .5 ? 1 : -1), off = (.105+.036*toss())*scale*side;
+      const out = side*(swim ? .35 + toss() : (1.25+2.43*toss())*(.62+.38*shake));
+      const forward = swim ? -toss()*.74 : (toss()-.5)*1.92;
+      d.x = p.x + sn*along + cs*off;
+      d.y = p.y + (swim ? .045 : (.47 + along*.38 + toss()*.12)*scale);
+      d.z = p.z + cs*along - sn*off;
+      d.vx = forward*sn + out*cs; d.vz = forward*cs - out*sn;
+      d.vy = swim ? 1.1+toss()*1.24 : (toss()-.29)*3.25;
+      d.floor = p.y; d.r = (.004+toss()*.007)*scale;
+      d.age = 0; d.life = .79; d.streak = .013;
+    }
+  }
+
+  function paddle(k, dt) {
+    if (dt <= 0) return;
+    const pole = k?.boat === 'kayak' && !k.beached && k.strokeAmp > .02 ? k.paddle : null;
+    if (pole) pole.updateWorldMatrix(true, false);
+    for (let i = 0; i < 2; i++) {
+      const a = tips[i];
+      if (!pole) { a.ready = false; continue; }
+      tip.set(i ? 1.24 : -1.24, 0, .01).applyMatrix4(pole.matrixWorld);
+      speed.subVectors(tip, a.last).multiplyScalar(1 / dt);
+      a.last.copy(tip);
+      const level = waterLevel(tip.x, tip.z);
+      if (level == null || riverDepth(tip.x, tip.z) < .025) { a.ready = false; continue; }
+      const wet = tip.y < level + (a.wet ? .012 : -.012);
+      if (!a.ready || dt > .12 || speed.lengthSq() > 24 * 24) {
+        a.ready = true; a.wet = tip.y < level; a.film = a.carry = 0;
+        continue;
+      }
+      const crossing = a.wet !== wet;
+      a.wet = wet;
+      if (crossing) {
+        const power = Math.min(1, Math.abs(speed.y) * .24);
+        a.film = wet ? 0 : power;
+        if (power > .1) {
+          a.carry = power * (wet ? 23 : 14);
+          ring(tip.x, level, tip.z, .05, .235, .62, .23 * power);
+        }
+      } else if (a.film > .02) {
+        const next = a.film * Math.exp(-dt * 9);
+        a.carry += (a.film - next) * 20;
+        a.film = next;
+      } else continue;
+      while (a.carry >= 1) {
+        a.carry--;
+        const d = drop(), spread = crossing ? .066 : .033;
+        const f = crossing ? .12 : .11 + toss() * .25;
+        d.x = tip.x + (toss() - .5) * spread * 2;
+        d.y = crossing ? level + .024 : tip.y;
+        d.z = tip.z + (toss() - .5) * spread * 2;
+        d.vx = speed.x * f + (toss() - .5) * spread * 28;
+        d.vz = speed.z * f + (toss() - .5) * spread * 28;
+        d.vy = crossing ? .46 + toss() * 1.75 : speed.y * f * .5 - .28;
+        d.r = .0023 + toss() * (crossing ? .006 : .0034);
+        d.streak = .007 + toss() * .007;
+        d.age = 0; d.life = 1.1; d.floor = level;
+      }
+    }
+  }
+
   // Watching the player: who is in the water, and when they cross its surface. ent the active vehicle or null.
   let was = null, px = 0, py = 0, pz = 0, cool = 0;
   function track(ent, kind, dt) {
@@ -239,8 +334,9 @@ function createWaterSplash(scene) {
       cool = 0.6;
     }
     was.inside = inside;
-    // the body breaks the surface: spray off the bow and a wake
-    if (inside && depth < (kind === 'car' ? 1.5 : kind === 'person' ? 1.4 : 1.1)) wade(p.x, level, p.z, vx, vz, size, length, depth, dt);
+    // a vehicle breaks the surface: spray off the bow and a wake (someone wading leaves none: drops and rings round
+    // their legs, however faint, read as a white halo)
+    if (inside && kind !== 'person' && depth < (kind === 'car' ? 1.5 : 1.1)) wade(p.x, level, p.z, vx, vz, size, length, depth, dt);
     return event;
   }
 
@@ -280,14 +376,24 @@ function createWaterSplash(scene) {
       const v = Math.hypot(d.vx, d.vy, d.vz);
       dir.set(d.vx, d.vy, d.vz).multiplyScalar(1 / (v || 1));
       q.setFromUnitVectors(up, dir);
-      sc.set(d.r, d.r * 2 + v * 0.04, d.r);
-      drops.setMatrixAt(n++, m.compose(p.set(d.x, d.y, d.z), q, sc));
+      // Long streaks hold up at chase distance, but become solid rods
+      // across the paddler's view. Shorten and thin only nearby spray.
+      p.set(d.x, d.y, d.z);
+      const far = camera ? THREE.MathUtils.smoothstep(p.distanceToSquared(camera.position), .04, 6.25) : 1;
+      const r = d.r * (.17 + .83 * far);
+      sc.set(r, r * 2 + v * d.streak * (.12 + .88 * far), r);
+      drops.setMatrixAt(n++, m.compose(p, q, sc));
     }
     drops.count = n;
-    drops.instanceMatrix.needsUpdate = true;
+    if (n) {
+      drops.instanceMatrix.clearUpdateRanges();
+      drops.instanceMatrix.addUpdateRange(0, n * 16);
+      drops.instanceMatrix.needsUpdate = true;
+    }
 
     n = 0;
     if (camera) q.copy(camera.quaternion); else q.identity();
+    dir.set(0, 0, -1).applyQuaternion(q);
     const mdrag = Math.exp(-1.2 * dt);
     for (const s of M) {
       if (s.life <= 0) continue;
@@ -297,7 +403,10 @@ function createWaterSplash(scene) {
       s.vx *= mdrag; s.vz *= mdrag; s.vy = s.vy * mdrag - 0.3 * dt;
       s.x += s.vx * dt; s.y += s.vy * dt; s.z += s.vz * dt;
       const k = s.age / s.life, r = s.r * (0.6 + k * 1.4);
-      mistFade.array[n] = Math.sin(Math.PI * Math.min(1, k * 1.1 + 0.05));
+      // Fade a camera-facing puff out before the eye passes through
+      // its plane, even if the centre is well off to one side.
+      const depth = camera ? p.set(s.x, s.y, s.z).sub(camera.position).dot(dir) : 1;
+      mistFade.array[n] = Math.sin(Math.PI * Math.min(1, k * 1.1 + 0.05)) * THREE.MathUtils.smoothstep(depth, .15, .95);
       mist.setMatrixAt(n++, m.compose(p.set(s.x, s.y, s.z), q, sc.set(r, r, r)));
     }
     mist.count = n;
@@ -320,7 +429,7 @@ function createWaterSplash(scene) {
     ringFade.needsUpdate = true;
   }
 
-  return { group, update, track, spray };
+  return { group, update, track, spray, paddle, dogSplash };
 }
 
 export { createWaterSplash };

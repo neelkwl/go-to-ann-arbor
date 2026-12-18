@@ -1,13 +1,15 @@
 import * as THREE from 'three/webgpu';
 import { attribute, float, mix, smoothstep, positionGeometry, normalWorld, vec3 } from 'three/tsl';
 import { mergeGeometries, toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
-import { asset, log } from '../lamp-game.js';
+import { log } from '../lamp-game.js';
+import { asset } from './city-asset.js';
 import { groundHeight, groundTilt, waterLevel, riverDepth, riverbedHeight } from './terrain.js';
 import { inCascades } from './cascades.js';
 import { PARKING_LOTS } from './city-config.js';
 import { GEO } from './city-geodata.js';
 import { curbParking, linkOf } from './curb-parking.js';
 import { polygonContains } from './building-collision.js';
+import { TIER, XBOX } from './device-tier.js';
 
 // Trucks with trailers: semis (a long-nosed sleeper tractor pulling a 53 ft box trailer, or a 48 ft flatbed with
 // lumber on it) and pickups towing a boat on its trailer or an enclosed V-nose cargo trailer. In traffic (traffic.js:
@@ -585,7 +587,7 @@ function truckTyre(parts, x, y, z, r, w, outward, inner = false) {
     prof.push(new THREE.Vector2(r * 0.66 + (r * 0.34) * (0.86 + 0.14 * Math.cos(a)) + (Math.cos(a) > 0.3 ? 0 : -0.01), (w / 2) * Math.sin(a)));
   }
   prof.unshift(new THREE.Vector2(r * 0.64, -w / 2)); prof.push(new THREE.Vector2(r * 0.64, w / 2));
-  parts.push(piece(new THREE.LatheGeometry(prof, 28).rotateZ(Math.PI / 2), TYRE, x, y, z));
+  parts.push(piece(new THREE.LatheGeometry(prof, TIER.name === 'phone' && !XBOX ? 18 : 28).rotateZ(Math.PI / 2), TYRE, x, y, z)); // (fewer round on a phone)
   // the tread's grooves round it
   for (const t of [-0.22, 0.22]) parts.push(piece(new THREE.TorusGeometry(r * 0.995, 0.012, 4, 36).rotateY(Math.PI / 2), 0x0b0b0c, x + t * w, y, z));
   if (inner) return;
@@ -786,20 +788,34 @@ const paintFor = (kind, k) => {
 // the parked rigs below), each instance its own tint
 // ---------------------------------------------------------------------------------------------------------------------
 const dummy = new THREE.Object3D();
-function createRigDrawer(group, counts) {
+function createRigDrawer(group, counts, { parked = false } = {}) {
   const mat = rigMaterial();
-  const meshes = {};
+  // Moving traffic is filtered by the player's view before draw(). A
+  // parked rig may be across town. Share the shape but give each parked
+  // instance its own bounds, tested by each view and sun cascade.
+  const batches = {};
   const make = (key, geo, n) => {
-    n = Math.max(1, n);
-    const g = geo.clone();
-    g.setAttribute('tint', new THREE.InstancedBufferAttribute(new Float32Array(n * 3).fill(1), 3));
-    const m = new THREE.InstancedMesh(g, mat, n);
-    m.count = 0;
-    m.castShadow = m.receiveShadow = true;
-    m.frustumCulled = false;
-    m.name = `Rig:${key}`;
-    group.add(m);
-    meshes[key] = m;
+    const shape = geo.clone();
+    if (parked && !shape.boundingSphere) shape.computeBoundingSphere();
+    const slots = [];
+    function slot() {
+      const g = new THREE.BufferGeometry();
+      for (const [k, a] of Object.entries(shape.attributes)) g.setAttribute(k, a);
+      g.setIndex(shape.index);
+      g.boundingSphere = shape.boundingSphere;
+      const cap = parked ? 1 : n;
+      g.setAttribute('tint', new THREE.InstancedBufferAttribute(new Float32Array(cap * 3).fill(1), 3));
+      const m = new THREE.InstancedMesh(g, mat, cap);
+      m.count = 0;
+      m.castShadow = m.receiveShadow = true;
+      m.frustumCulled = parked;
+      m.name = `Rig:${key}`;
+      group.add(m);
+      slots.push(m);
+      return m;
+    }
+    slot();
+    batches[key] = { slots, slot, used: 0 };
   };
   if (counts.tractor) make('tractor', SHARED.tractor ??= tractorGeo(true), counts.tractor);
   if (counts.rollback) make('rollback', SHARED.rollback ??= rollbackGeo(), counts.rollback);
@@ -807,30 +823,50 @@ function createRigDrawer(group, counts) {
   for (const k of Object.keys(RAMP_GEO)) if (counts[k]) make(k, SHARED[k] ??= RAMP_GEO[k](), counts[k]);
   if (counts.runabout) make('runabout', SHARED.runabout ??= runaboutGeo(), counts.runabout);
   const dirty = new Set();
-  function begin() { for (const m of Object.values(meshes)) m.count = 0; }
+  const all = Object.values(batches);
+  function begin() {
+    for (const batch of all) {
+      batch.used = 0;
+      for (const m of batch.slots) m.count = 0;
+    }
+  }
   // one at (x, y, z) heading yaw, tilted by pitch (nose up positive) and roll, its colour `paint` [r, g, b]
   function draw(key, x, y, z, yaw, pitch, roll, paint) {
-    const m = meshes[key];
-    if (!m || m.count >= m.instanceMatrix.count) return;
+    const batch = batches[key];
+    if (!batch || batch.used >= counts[key]) return;
+    const m = batch.slots[parked ? batch.used : 0] ?? batch.slot();
+    batch.used++;
     const i = m.count++;
     dummy.position.set(x, y, z);
     dummy.rotation.set(-pitch, yaw, -roll, 'YXZ');
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
     m.setMatrixAt(i, dummy.matrix);
+    if (parked) m.computeBoundingSphere();
     const t = m.geometry.attributes.tint.array, o = i * 3;
     if (t[o] !== paint[0] || t[o + 1] !== paint[1] || t[o + 2] !== paint[2]) { t[o] = paint[0]; t[o + 1] = paint[1]; t[o + 2] = paint[2]; dirty.add(m); }
   }
   function end() {
-    for (const m of Object.values(meshes)) {
+    for (const batch of all) for (const m of batch.slots) {
+      if (m.count === 0) continue;
       m.instanceMatrix.clearUpdateRanges();
-      m.instanceMatrix.addUpdateRange(0, Math.max(1, m.count) * 16);
+      m.instanceMatrix.addUpdateRange(0, m.count * 16);
       m.instanceMatrix.needsUpdate = true;
     }
     for (const m of dirty) { m.geometry.attributes.tint.needsUpdate = true; }
     dirty.clear();
   }
-  return { meshes, begin, draw, end };
+  // Keep the largest vans in sight well past the parked cars. Skip
+  // distant docks even when looking along a long, open street.
+  const reach2 = (1100 * Math.max(0.5, TIER.farCut ?? 1)) ** 2;
+  const near = (p, q) => (q.x - p.x) ** 2 + (q.z - p.z) ** 2 < reach2;
+  function showNear(camera) {
+    for (const batch of all) for (const m of batch.slots) {
+      const p = m.boundingSphere?.center;
+      m.visible = !!p && near(p, camera.position);
+    }
+  }
+  return { capacity: counts, begin, draw, end, showNear };
 }
 const SHARED = {};
 const rgbOf = (hex) => { C.setHex(hex); return [Math.fround(C.r), Math.fround(C.g), Math.fround(C.b)]; };
@@ -1089,7 +1125,7 @@ async function buildTruckRigs(group, nearTrack = null, solids = [], keep = null)
     tractor: semis.length + SPARE, van: semis.length + SPARE, flatbed: semis.length + SPARE,
     boat: towed.length + SPARE, boattrailer: towed.length + SPARE, runabout: 12, cargo: towed.length + SPARE,
     boatramp: LOOSE, flatramp: LOOSE, cargoramp: LOOSE, vanramp: LOOSE, lumber: LOOSE, rollback: rollbacks.length + SPARE
-  });
+  }, { parked: true });
   // the boxes: a semi's tractor and trailer; a pickup's trailer (the pickup is parked-cars.js's)
   const colliders = [];
   const obb = (cx, cz, yaw, hx, hz, top) => {
@@ -1439,7 +1475,7 @@ async function buildTruckRigs(group, nearTrack = null, solids = [], keep = null)
   function leave(look, x, z, yaw, tyaw) {
     let r = semis.find((s) => s.gone && s.trailer === look.trailer && s.hex === look.hex && s.thex === look.thex);
     if (!r) {
-      if (semis.length >= drawer.meshes.tractor.instanceMatrix.count) return [];
+      if (semis.length >= drawer.capacity.tractor) return [];
       semis.push(r = { kind: 'semi', trailer: look.trailer, hex: look.hex, thex: look.thex, home: null });
     }
     Object.assign(r, { x, z, yaw, tyaw, gone: false, paint: null, tpaint: null });
@@ -1464,7 +1500,7 @@ async function buildTruckRigs(group, nearTrack = null, solids = [], keep = null)
     let t = towed.find((o) => o.gone && same(o.trailer, look.trailer) && o.thex === look.thex);
     if (t) t.trailer = look.trailer;
     if (!t) {
-      if (towed.filter((o) => o.trailer === look.trailer).length >= drawer.meshes[look.trailer].instanceMatrix.count) return [];
+      if (towed.filter((o) => o.trailer === look.trailer).length >= drawer.capacity[look.trailer]) return [];
       towed.push(t = { trailer: look.trailer, thex: look.thex, home: null });
       t.kind0 = look.trailer;
     }
@@ -1628,7 +1664,7 @@ async function buildTruckRigs(group, nearTrack = null, solids = [], keep = null)
     // (one taken from traffic: a spare, while there's room to draw it)
     let r = heldRollback || rollbacks.find((o) => o.gone && ROLLBACK_HEX(o) === look.hex) || rollbacks.find((o) => o.gone);
     heldRollback = null;
-    if (!r && rollbacks.length < drawer.meshes.rollback.instanceMatrix.count) rollbacks.push(r = { hex: '#e9e9e4', home: null });
+    if (!r && rollbacks.length < drawer.capacity.rollback) rollbacks.push(r = { hex: '#e9e9e4', home: null });
     if (!r) return [];
     if (look.hex != null && ROLLBACK_HEX(r) !== look.hex) r.hex = '#' + look.hex.toString(16).padStart(6, '0');
     standRollback(r, x, z, yaw);
@@ -1647,7 +1683,7 @@ async function buildTruckRigs(group, nearTrack = null, solids = [], keep = null)
   redraw();
   log(`[rigs] ${rollbacks.length} rollbacks at the curb, ${semis.length} semis at docks, ${towed.filter((t) => t.trailer === 'boat').length} boats and ${towed.filter((t) => t.trailer === 'cargo').length} cargo trailers parked`);
   let moving = null;
-  return { set moving(f) { moving = f; }, rollbacks, group, colliders, semis, towed, update, nearest, take, leave, nearestRollback, takeRollback, leaveRollback, claimRollback, trailerAt, takeTrailer, leaveTrailer, claim, home,
+  return { set moving(f) { moving = f; }, rollbacks, group, colliders, semis, towed, update, showNear: drawer.showNear, nearest, take, leave, nearestRollback, takeRollback, leaveRollback, claimRollback, trailerAt, takeTrailer, leaveTrailer, claim, home,
     boatAfloat, setBoat, emptyTrailer, nearestBoat, floatBoat, liftBoat, knockBoat, dropBoat, collide, loose, hooks, unhitch, hitch, looseNear, rampTop, bodyOf, boatMoved: () => { changed = true; }, launched, pickupSpots, keepOut, get count() { return semis.length + towed.length; } };
 }
 

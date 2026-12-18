@@ -1,7 +1,21 @@
 import * as THREE from 'three/webgpu';
-import { Fn, float, color, positionWorld, uniform, mod, fract, step, smoothstep, mix, uv, fwidth, abs, min, max } from 'three/tsl';
-import { groundHeight, groundHeightNode, groundStreamCenter, deckTop, drawOver } from './terrain.js';
+import { Fn, float, color, positionWorld, uniform, mod, fract, step, smoothstep, mix, uv, sin, cos, time, clamp, floor, length, vec2, vec3, instanceIndex, positionGeometry, positionLocal, varying, normalize, transformNormalToView, frontFacing } from 'three/tsl';
+import { cityGround, groundHeight, groundHeightNode, groundStreamCenter, deckTop, drawOver, waterLevel, riverDepth, footbridgeTop, bridgeDecks } from './terrain.js';
+import { buildPosts } from './sports-posts.js';
+import { buildCourtNets } from './court-nets.js';
+import { parkFixtures } from './park-fixtures.js';
+import { fitSupports, parkFinish } from './park-finish.js';
+import { PAD_LIFT, pavilionIndex } from './pavilion-sites.js';
+import { pavilionModel } from './park-pavilions.js';
+import { DOG_PARKS, dogParkFixture } from './dog-park-sites.js';
+import { anchorFrame, settleParkSeats } from './park-ground.js';
+import { blockLift } from './wheel-support.js';
+import { b2bTop } from './b2b-trail.js';
+import { bridgeLampSeat } from './bridge-structure.js';
 import { TIER } from './device-tier.js';
+import { nextTask } from './next-task.js';
+import { twinLamp, singlePost, castIron, frostedGlass } from './globe-lamps.js';
+import { detailRange } from './scene-culling.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   AVENUES,
@@ -16,21 +30,26 @@ import {
   BLOCKS,
   LANDMARK_SITES
 } from './city-config.js';
-import { cityUniforms, createSteamMaterial, createTreeGrateMaterial } from './tsl-materials.js';
-import { createTreeField, createShrubs } from './trees.js';
+import { bakeWoodsFloor, treeWind, cityUniforms, createSteamMaterial, createTreeGrateMaterial } from './tsl-materials.js';
+import { createTreeField, createShrubs, TREE_SPECIES } from './trees.js';
+import { treePits } from './tree-pits.js';
 import { b2bNearest, B2B_TREAD } from './b2b-route.js';
 import { log } from '../lamp-game.js';
 import { REAL_TREES, REAL_TREE_KINDS, REAL_TREE_HEIGHTS } from './tree-geodata.js';
-import { placeStreetTrees, dropCanopyFill } from './tree-placements.js';
+import { placeStreetTrees, dropCanopyFill, pathTreeFilter } from './tree-placements.js';
 import { yardTreeSites, yardLeaves } from './drafted-yards.js';
 import { woodsTrees } from './yards.js';
 import { LIFT } from './ground-lifts.js';
 import { REAL_BUILDINGS } from './building-geodata.js';
+import { campusGrounds, campusTrees } from './campus-trees.js';
 import { CHAMPION_TREES } from './champion-trees.js';
 import { createFoodCartParts } from './street-props.js';
 import { pavedPlazaRects, bigParkClearings, parkTreeSites, parkLampSites, parkLampMeshes } from './city-grid.js';
 import { bryantParkLawn } from './landmarks.js';
 import { GEO } from './city-geodata.js';
+import { TRAILS, HIKING_PATHS } from './hiking-trails.js';
+import { trailGrid } from './trail-grid.js';
+import { railGrid } from './rail-grid.js';
 import { createParkLampPoolMaterial } from './tsl-materials.js';
 
 // the surveyed buildings in 25 m cells (by their boxes), for the woods' understory to keep out of yards
@@ -52,77 +71,24 @@ function nearBuildings(cx, cz) {
   return buildingCells.get(cx + ',' + cz) || [];
 }
 
-// Lamp: the floor of the woods: under each tree of a wood (yards.js woodsTrees kind 0, and the canopy's own woods
-// away from buildings, as the understory has them) a ragged patch of fallen leaves, dead wood and low brush 4 to 6 m
-// across, laid just over the lawn on the slope of the ground there, the patches running together under a wood so its floor is brown and
-// dark green rather than the mown lawn round the houses. [x, z, r, ...]; drawn within 220 m
-let woodsFloorTexture = null;
-function woodsFloor(list) {
-  if (!woodsFloorTexture) {
-    const c = document.createElement('canvas');
-    c.width = c.height = 128;
-    const g = c.getContext('2d');
-    let seed = 7;
-    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-    // a ragged blob: overlapping blotches, densest in the middle, mostly the shaded dark greens of low brush and
-    // ground cover, with some of last year's leaves
-    for (let k = 0; k < 160; k++) {
-      const a = rnd() * Math.PI * 2, d = Math.sqrt(rnd()) * 46, r = 5 + rnd() * 14;
-      const v = rnd();
-      g.fillStyle = v < 0.7 ? `rgb(${44 + rnd() * 18},${60 + rnd() * 20},${28 + rnd() * 12})`
-        : v < 0.88 ? `rgb(${58 + rnd() * 16},${70 + rnd() * 16},${34 + rnd() * 10})` : `rgb(${84 + rnd() * 20},${72 + rnd() * 16},${48 + rnd() * 12})`;
-      g.beginPath();
-      g.arc(64 + Math.cos(a) * d, 64 + Math.sin(a) * d, r, 0, Math.PI * 2);
-      g.fill();
-    }
-    woodsFloorTexture = new THREE.CanvasTexture(c);
-    woodsFloorTexture.colorSpace = THREE.SRGBColorSpace;
-  }
-  const n = list.length / 3;
-  const mat = new THREE.MeshStandardNodeMaterial({ map: woodsFloorTexture, alphaTest: 0.5, roughness: 1, metalness: 0 });
-  const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), mat, n);
-  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), q2 = new THREE.Quaternion(), p = new THREE.Vector3(),
-    sc = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0), nrm = new THREE.Vector3(), tint = new THREE.Color();
-  // (kept off the sidewalk: a patch no wider than its distance in from the block's sidewalk ring allows)
-  const SIDEWALK = GEO.frame?.sidewalk || 4.6;
-  const inFromCurb = (x, z) => {
-    const b = blockAt(x, z);
-    if (!b) return 0;
-    let d = Infinity;
-    const P = b.poly;
-    for (let a = 0, c = P.length - 1; a < P.length; c = a++) {
-      const ax = P[c].x, az = P[c].z, ex = P[a].x - ax, ez = P[a].z - az, L = ex * ex + ez * ez || 1;
-      const t = Math.max(0, Math.min(1, ((x - ax) * ex + (z - az) * ez) / L));
-      d = Math.min(d, Math.hypot(x - ax - t * ex, z - az - t * ez));
-    }
-    return d - SIDEWALK - 0.4;
-  };
-  let kept = 0;
-  for (let i = 0; i < n; i++) {
-    const x = list[i * 3], z = list[i * 3 + 1], r = list[i * 3 + 2];
-    const size = Math.min(8 + r * 4, 2 * inFromCurb(x, z));
-    if (size < 3) continue;
-    // the ground's slope there, from its heights a couple of metres either way
-    const hx = groundHeight(x + 2, z) - groundHeight(x - 2, z), hz = groundHeight(x, z + 2) - groundHeight(x, z - 2);
-    nrm.set(-hx / 4, 1, -hz / 4).normalize();
-    q.setFromUnitVectors(up, nrm).multiply(q2.setFromAxisAngle(up, r * 97));
-    mesh.setMatrixAt(kept, m4.compose(p.set(x, groundHeight(x, z) + LIFT.lawn + LIFT.over, z), q, sc.set(size, 1, size)));
-    mesh.setColorAt(kept++, tint.setScalar(0.8 + ((r * 31.7) % 1) * 0.3));
-  }
-  mesh.count = kept;
-  mesh.instanceMatrix.needsUpdate = true;
-  mesh.instanceColor.needsUpdate = true;
-  mesh.computeBoundingSphere();
-  mesh.name = 'WoodsFloor';
-  mesh.receiveShadow = true;
-  mesh.userData.cullDistance = 220;
-  mesh.userData.fixedCount = true; // (fewer patches than it was made for: still cut into squares and culled, scene-culling.js)
-  mesh.userData.terrain = 'set';
-  log(`[trees] woods floor: ${kept} patches (${n - kept} by a sidewalk left out)`);
-  return mesh;
-}
-
 // Instanced street furniture, traffic signals, trees and nearby light pools.
+
+// Query the same moving cells as the collision solver, including the
+// trunks streamed in around the viewer. A fallen fixture has no scent.
+export function nearestDogScent(near, x, z, ignore = null) {
+  let score = Infinity, best = null;
+  for (let i = 0; i < near.length; i++) {
+    const box = near[i], o = box.knock || box.fixedTree;
+    if (!o || o === ignore || o.down || o.loose) continue;
+    const k = o.kind;
+    if (k !== 'hydrant' && k !== 'tree' && k !== 'lamp') continue;
+    const d = (o.x-x)**2 + (o.z-z)**2;
+    if (d > 3.5*3.5) continue;
+    const weighted = k === 'hydrant' ? d*.44 : d;
+    if (weighted < score) { best = o; score = weighted; }
+  }
+  return best;
+}
 
 function createStreetSignBladeTexture(label) {
   const c = document.createElement('canvas');
@@ -201,7 +167,7 @@ function createWalkSignalMaterial(clock) {
   return mat;
 }
 
-function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStructure = null, draftedYard = [], keepOut = []) {
+async function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStructure = null, draftedYard = [], keepOut = [], paved = null, pavilions = [], skatePark = null) {
   const group = new THREE.Group();
   group.name = 'StreetDetails';
 
@@ -234,8 +200,7 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   // Cobra-head LED streetlight lens & pedestrian post-top globe: pale diffuser by day, warm white after dusk
   const lampBulbGlow = new THREE.MeshBasicNodeMaterial();
   lampBulbGlow.colorNode = mix(color(0x8f918c), color(0xfff1d6).mul(2.1), smoothstep(0.4, 1.1, cityUniforms.uInteriorGlow));
-  const pedGlobeGlow = new THREE.MeshBasicNodeMaterial();
-  pedGlobeGlow.colorNode = mix(color(0xd4d2c8), color(0xffe4b0).mul(1.95), smoothstep(0.4, 1.1, cityUniforms.uInteriorGlow));
+  const pedGlobeGlow = frostedGlass(cityUniforms);
   const streetBladeMat = new THREE.MeshStandardNodeMaterial({
     map: createStreetSignBladeTexture('5TH AVE · 42 ST'),
     roughness: 0.32
@@ -265,25 +230,14 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   // Cobra-head luminaire on the end of the arm: flattened grey housing, flat lens underneath
   const lampHousingGeo = new THREE.SphereGeometry(1, 14, 4, 0, Math.PI * 2, 0, Math.PI / 2).scale(0.7, 0.2, 0.3);
   const lampLensGeo = new THREE.CircleGeometry(1, 16).rotateX(Math.PI / 2).scale(0.6, 1, 0.24).translate(0, -0.005, 0);
-  // Classic NYC cast-iron pedestrian post-top globe lightpole (fluted base + shaft + decorative capital + opal globe)
-  const pedLampPostGeo = mergeGeometries([
-    new THREE.CylinderGeometry(0.11, 0.16, 0.85, 10).translate(0, 0.425, 0),
-    new THREE.CylinderGeometry(0.065, 0.085, 2.75, 10).translate(0, 2.22, 0),
-    new THREE.CylinderGeometry(0.14, 0.07, 0.16, 10).translate(0, 3.62, 0)
-  ]);
+  const fineLamps = TIER.name === 'full' || TIER.name === 'light';
+  const lampLevel = fineLamps ? 'near' : 'mobile';
+  const pedLampPostGeo = singlePost(lampLevel);
   const pedGlobeGeo = new THREE.SphereGeometry(0.23, 8, 6).translate(0, 3.84, 0);
   // Ann Arbor's downtown ornamental streetlight: a black fluted post about 4.5 m tall with a scrolled crossarm and two
   // white globes, along Main, Liberty, Washington, Fourth and Fifth (GEO.streetlights kind 2)
-  const ornatePostGeo = mergeGeometries([
-    new THREE.CylinderGeometry(0.13, 0.19, 0.95, 10).translate(0, 0.475, 0),
-    new THREE.CylinderGeometry(0.07, 0.095, 3.2, 10).translate(0, 2.55, 0),
-    new THREE.CylinderGeometry(0.12, 0.07, 0.18, 10).translate(0, 4.2, 0),
-    new THREE.CylinderGeometry(0.035, 0.035, 1.02, 6).rotateZ(Math.PI / 2).translate(0, 4.32, 0),
-    ...[-0.48, 0.48].map((ax) => new THREE.CylinderGeometry(0.1, 0.05, 0.14, 8).translate(ax, 4.42, 0)),
-    new THREE.ConeGeometry(0.05, 0.3, 6).translate(0, 4.68, 0)
-  ]);
-  const ornateGlobeGeo = mergeGeometries([-0.48, 0.48].map((ax) => new THREE.SphereGeometry(0.21, 10, 8).translate(ax, 4.68, 0)));
-  const ornateMetalMat = new THREE.MeshStandardNodeMaterial({ color: 0x1c1e20, roughness: 0.5, metalness: 0.55 });
+  const nearLamp = twinLamp(lampLevel);
+  const ornateMetalMat = castIron();
 
   // =========================================================================
   // 1. NYC CANTILEVERED TRAFFIC SIGNALS, STREET BLADES & WALK SIGNALS
@@ -348,7 +302,9 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   };
 
   // nothing stands inside a parking structure: its decks would have a pole or a tree through them
+  const nearTrack = railGrid(GEO.rail);
   const isClearOfPoles = (x, z, minDist = 6.0) => {
+    if (nearTrack(x, z, 2.85)) return false;
     if (inStructure?.(x, z)) return false;
     const md2 = minDist * minDist;
     for (let ix = Math.floor((x - minDist) / POLE_CELL); ix <= Math.floor((x + minDist) / POLE_CELL); ix++) {
@@ -470,13 +426,81 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   // each with a warm pool of light under it after dusk. The made-up ones along every block stand in without the map.
   const realLights = GEO.streetlights || [];
   const lightPools = [];
+  // Lamp: a cobra head the map has standing in a street's lanes (where the city's point lies on a strip the game paves
+  // over, as between Packard St and its service drive, and the build pushed it out across the street) stands instead
+  // on the nearest curb island square off the street's centreline, on its own side if there's one within a few metres
+  // of the curb, else the far side, its arm turned back over the street; none if neither side has ground for it.
+  // A light already beyond the street's edge, or on a median, is left where the city put it.
+  const roadFoot = (px, pz) => {
+    let best = null;
+    for (const r of GEO.roads || []) {
+      const p = r[5];
+      for (let k = 0; k + 3 < p.length; k += 2) {
+        const ax = p[k], az = p[k + 1], dx = p[k + 2] - ax, dz = p[k + 3] - az;
+        if (Math.abs(px - ax) > 60 + Math.abs(dx) || Math.abs(pz - az) > 60 + Math.abs(dz)) continue;
+        const L2 = dx * dx + dz * dz;
+        if (!L2) continue;
+        const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / L2));
+        const fx = ax + t * dx, fz = az + t * dz, d = Math.hypot(px - fx, pz - fz);
+        if (!best || d < best.d) { const L = Math.sqrt(L2); best = { d, fx, fz, ux: dx / L, uz: dz / L, half: r[1] / 2 }; }
+      }
+    }
+    return best;
+  };
+  const verge = (x, z, pad = 0.45) => {
+    const b = blockAt(x, z);
+    if (!b || b.median) return false;
+    for (const [ox, oz] of [[pad, 0], [-pad, 0], [0, pad], [0, -pad]]) {
+      const q = blockAt(x + ox, z + oz);
+      if (!q || q.median) return false;
+    }
+    return true;
+  };
+  const kerbLight = (lx, lz) => {
+    if (blockAt(lx, lz)) return { lx, lz };
+    const f = roadFoot(lx, lz);
+    if (!f || f.d > f.half + 0.2) return { lx, lz };
+    const nx = -f.uz, nz = f.ux, side = (lx - f.fx) * nx + (lz - f.fz) * nz >= 0 ? 1 : -1;
+    for (const sg of [side, -side]) {
+      for (let d = f.half + 0.4; d <= f.half + 4.5; d += 0.25) {
+        const x = f.fx + nx * sg * d, z = f.fz + nz * sg * d;
+        if (verge(x, z)) return { lx: x, lz: z, outX: -nx * sg, outZ: -nz * sg };
+      }
+      // a pole on the curb line itself with no ground behind it there: left at the curb rather than sent across
+      if (sg === side && f.half - f.d < 0.6) return { lx, lz };
+    }
+    return null;
+  };
   for (let i = 0; i < realLights.length; i += 4) {
-    const lx = realLights[i], lz = realLights[i + 1], post = realLights[i + 2] === 1, ornate = realLights[i + 2] === 2;
-    const a = realLights[i + 3] * Math.PI / 180, outX = Math.cos(a), outZ = Math.sin(a);
+    const post = realLights[i + 2] === 1, ornate = realLights[i + 2] === 2;
+    let lx = realLights[i], lz = realLights[i + 1];
+    const a = realLights[i + 3] * Math.PI / 180;
+    let outX = Math.cos(a), outZ = Math.sin(a);
+    if (!post && !ornate) {
+      const k = kerbLight(lx, lz);
+      if (!k) continue;
+      ({ lx, lz } = k);
+      if (k.outX != null) { outX = k.outX; outZ = k.outZ; }
+    }
+    // The riverside footbridges stand above the normal height field.
+    // A pole on the railing belongs to the deck, with its own globe
+    // and real light. No ground-level light pool or obstacle in the water.
+    const ground = groundHeight(lx, lz);
+    const wet = riverDepth(lx, lz) > .05 && (waterLevel(lx, lz) ?? -Infinity) > ground - .1;
+    if (wet || post && footbridgeTop(lx, lz) > ground + .16) {
+      const seat = bridgeLampSeat(bridgeDecks(), lx, lz);
+      if (seat && isClearOfPoles(seat.x, seat.z, 1.2)) {
+        const x = Math.fround(seat.x), z = Math.fround(seat.z);
+        const base = seat.y - groundHeight(x, z);
+        pedPostMatrices.push(new THREE.Matrix4().makeTranslation(x, base - .025, z));
+        streetPointSites.push({ x, y: base + 3.815, z, color: 0xffe0aa, intensity: 28, dist: 14, globe: globeOf(pedPostMatrices) });
+      }
+      continue;
+    }
     if (!isClearOfPoles(lx, lz, 1.2)) continue;
     // (Lamp) none over a bridge's open span, where the ground it's set on is the road or the tracks under the deck
     // (E Stadium Blvd's lights stood between the rails under it): the bridge's own lamps light its deck (river.js)
-    if (deckTop(lx, lz) - groundHeight(lx, lz) > 2) continue;
+    if (deckTop(lx, lz) - ground > 2) continue;
     addPole(lx, lz, 0.4);
     if (ornate) {
       // the crossarm along the curb, the globes either side of the post
@@ -721,9 +745,14 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
     for (let i = 0; i < lampHeadMatrices.length; i++) lampLensMesh.setColorAt(i, white);
     lampLensMesh.instanceColor.needsUpdate = true;
   }
-  const pedPosts = addMatrixArrayInstanced(pedLampPostGeo, poleMetalMat, pedPostMatrices);
-  // ~28k posts: they cast as 4-sided base + shaft (16 triangles instead of 120; scene-culling.js shadow stand-ins)
+  const pedPosts = addMatrixArrayInstanced(pedLampPostGeo, ornateMetalMat, pedPostMatrices);
   if (pedPosts) {
+    pedPosts.name = 'SingleLampPosts';
+    if (fineLamps) {
+      pedPosts.userData.cullDistance = 780;
+      detailRange(pedPosts, singlePost('far'), 42);
+    }
+    // Keep the four-sided base and shaft in both shadow cascades.
     pedPosts.userData.shadowStandIn = mergeGeometries([
       new THREE.CylinderGeometry(0.12, 0.18, 0.85, 4, 1, true).translate(0, 0.425, 0),
       new THREE.CylinderGeometry(0.072, 0.094, 2.85, 4, 1, true).translate(0, 2.275, 0)
@@ -732,8 +761,20 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   // (the globes each their own colour too, white, to go dark in a blackout as the lenses do)
   const globeMeshes = new Map();
   globeMeshes.set(pedPostMatrices, addMatrixArrayInstanced(pedGlobeGeo, pedGlobeGlow, pedPostMatrices, false));
-  addMatrixArrayInstanced(ornatePostGeo, ornateMetalMat, ornateMatrices);
-  globeMeshes.set(ornateMatrices, addMatrixArrayInstanced(ornateGlobeGeo, pedGlobeGlow, ornateMatrices, false));
+  const stems = addMatrixArrayInstanced(nearLamp.pole, ornateMetalMat, ornateMatrices);
+  const globes = addMatrixArrayInstanced(nearLamp.glass, pedGlobeGlow, ornateMatrices, false);
+  globeMeshes.set(ornateMatrices, globes);
+  if (stems && globes) {
+    stems.name = 'OrnatePosts';
+    globes.name = 'OrnateGlobes';
+    if (fineLamps) {
+      const farLamp = twinLamp('far');
+      stems.userData.cullDistance = 780;
+      globes.userData.cullDistance = 1160;
+      detailRange(stems, farLamp.pole, 54);
+      detailRange(globes, farLamp.glass, 54);
+    }
+  }
   for (const [list, mesh] of globeMeshes) {
     if (!mesh) continue;
     const white = new THREE.Color(1, 1, 1);
@@ -930,94 +971,31 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   // 6. FIRE HYDRANTS, PARK BENCHES, TABLES, SHELTERS & COURTS (the city's own maps; build-street-furniture.py)
   // =========================================================================
   const FURN_LAWN = 0.22; // between the sidewalk's top and the park lawn's: what stands on either sits on both
-  // one solid of several colored parts (y from its foot, +x along it), merged into one geometry for one instanced draw
-  const furnPart = (geo, hex, x = 0, y = 0, z = 0, ry = 0, rz = 0) => {
-    if (rz) geo.rotateZ(rz);
-    if (ry) geo.rotateY(ry);
-    geo.translate(x, y, z);
-    const c = new THREE.Color(hex);
-    const n = geo.attributes.position.count;
-    const col = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) { col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b; }
-    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    return geo;
-  };
-  const fBox = (w, h, d, hex, x, y, z, ry) => furnPart(new THREE.BoxGeometry(w, h, d), hex, x, y + h / 2, z, ry);
-  const fCyl = (r0, r1, h, hex, x, y, z, seg = 10) => furnPart(new THREE.CylinderGeometry(r0, r1, h, seg), hex, x, y + h / 2, z);
-  const fNozzle = (r, len, hex, x, y, z, ry) => furnPart(new THREE.CylinderGeometry(r, r, len, 8), hex, x, y, z, ry, Math.PI / 2);
-  const furnMat = new THREE.MeshStandardNodeMaterial({ vertexColors: true, roughness: 0.62, metalness: 0.1 });
-
-  const RED = 0xb3261e, SILVER = 0xc9ccd0, WOOD = 0x8a5a36, IRON = 0x2b2e32, GREEN = 0x2f4a38, STONE = 0x8d9095;
-  const FURN_SHAPES = {
-    hydrant: mergeGeometries([
-      fCyl(0.17, 0.19, 0.08, RED, 0, 0, 0), fCyl(0.12, 0.13, 0.56, RED, 0, 0.08, 0), fCyl(0.16, 0.16, 0.05, RED, 0, 0.62, 0),
-      fCyl(0.06, 0.13, 0.1, SILVER, 0, 0.67, 0), fCyl(0.03, 0.03, 0.05, SILVER, 0, 0.77, 0, 5),
-      fNozzle(0.045, 0.34, SILVER, 0, 0.45, 0, 0), fNozzle(0.07, 0.2, SILVER, 0, 0.42, 0.1, Math.PI / 2)
-    ]),
-    bench: mergeGeometries([
-      fBox(1.8, 0.05, 0.42, WOOD, 0, 0.42, 0), fBox(1.8, 0.32, 0.04, WOOD, 0, 0.55, -0.22),
-      fBox(0.06, 0.45, 0.46, IRON, -0.78, 0, -0.02), fBox(0.06, 0.45, 0.46, IRON, 0.78, 0, -0.02),
-      fBox(0.06, 0.5, 0.04, IRON, -0.78, 0.42, -0.24), fBox(0.06, 0.5, 0.04, IRON, 0.78, 0.42, -0.24)
-    ]),
-    trash: mergeGeometries([fCyl(0.28, 0.26, 0.88, GREEN, 0, 0, 0, 12), fCyl(0.3, 0.3, 0.06, IRON, 0, 0.88, 0, 12)]),
-    table: mergeGeometries([
-      fBox(1.8, 0.05, 0.76, WOOD, 0, 0.72, 0), fBox(1.8, 0.04, 0.26, WOOD, 0, 0.42, 0.62), fBox(1.8, 0.04, 0.26, WOOD, 0, 0.42, -0.62),
-      fBox(0.08, 0.72, 0.08, IRON, -0.7, 0, 0), fBox(0.08, 0.72, 0.08, IRON, 0.7, 0, 0),
-      fBox(0.08, 0.06, 1.5, IRON, -0.7, 0.36, 0), fBox(0.08, 0.06, 1.5, IRON, 0.7, 0.36, 0)
-    ]),
-    grill: mergeGeometries([fBox(0.09, 0.82, 0.09, IRON, 0, 0, 0), fBox(0.6, 0.24, 0.42, 0x1d1e20, 0, 0.82, 0), fBox(0.64, 0.03, 0.46, 0x4a4c50, 0, 1.06, 0)]),
-    fountain: mergeGeometries([fCyl(0.17, 0.22, 0.82, STONE, 0, 0, 0, 10), fCyl(0.3, 0.2, 0.14, SILVER, 0, 0.82, 0, 12)]),
-    rack: mergeGeometries([-0.6, 0, 0.6].flatMap((x) => [
-      fBox(0.05, 0.8, 0.05, SILVER, x, 0, -0.3), fBox(0.05, 0.8, 0.05, SILVER, x, 0, 0.3), fBox(0.05, 0.05, 0.65, SILVER, x, 0.78, 0)
-    ])),
-    shelter: mergeGeometries([
-      ...[[-3, -2.4], [3, -2.4], [-3, 2.4], [3, 2.4]].map(([x, z]) => fBox(0.18, 2.6, 0.18, 0x6b4a32, x, 0, z)),
-      fBox(7.4, 0.22, 6.0, 0x6b4a32, 0, 2.6, 0),
-      furnPart(new THREE.ConeGeometry(Math.SQRT1_2, 1, 4).rotateY(Math.PI / 4).scale(7.8, 1.3, 6.4), 0x4f3a30, 0, 3.47, 0),
-      fBox(1.8, 0.05, 0.76, WOOD, 0, 0.72, 0), fBox(1.8, 0.04, 0.26, WOOD, 0, 0.42, 0.62), fBox(1.8, 0.04, 0.26, WOOD, 0, 0.42, -0.62),
-      fBox(0.08, 0.72, 0.08, IRON, -0.7, 0, 0), fBox(0.08, 0.72, 0.08, IRON, 0.7, 0, 0)
-    ]),
-    // a blue mail collection box on its four feet, its domed top and the pull-down chute on the front (+z)
-    mailbox: mergeGeometries([
-      ...[[-0.24, -0.2], [0.24, -0.2], [-0.24, 0.2], [0.24, 0.2]].map(([x, z]) => fBox(0.06, 0.14, 0.06, 0x1d3f7a, x, 0, z)),
-      fBox(0.56, 0.92, 0.5, 0x1f4e96, 0, 0.14, 0),
-      furnPart(new THREE.CylinderGeometry(0.28, 0.28, 0.5, 14, 1, false, Math.PI / 2, Math.PI).rotateX(Math.PI / 2).scale(1, 0.55, 1), 0x1f4e96, 0, 1.06, 0),
-      fBox(0.4, 0.1, 0.05, 0xb9bec4, 0, 0.92, 0.26), fBox(0.44, 0.03, 0.02, 0xb9bec4, 0, 0.6, 0.26)
-    ]),
-    // a flagpole: a tapered white pole, a gold ball, and the flag out from it along +x
-    flagpole: mergeGeometries([
-      fCyl(0.22, 0.26, 0.2, 0x9a9890, 0, 0, 0, 12), fCyl(0.045, 0.075, 9, 0xeeeeea, 0, 0.2, 0, 10),
-      furnPart(new THREE.SphereGeometry(0.08, 10, 8), 0xc9a43a, 0, 9.26, 0),
-      ...Array.from({ length: 13 }, (_, k) => fBox(1.55, 0.069, 0.012, k % 2 ? 0xf4f2ee : 0xb22234, 0.81, 9.1 - (k + 1) * 0.069, 0)),
-      fBox(0.62, 0.483, 0.016, 0x3c3b6e, 0.35, 9.1 - 0.483, 0)
-    ]),
-    // a blue recycling cart with its lid
-    recycling: mergeGeometries([fBox(0.58, 0.95, 0.7, 0x2763a8, 0, 0, 0), fBox(0.62, 0.05, 0.74, 0x1f4f88, 0, 0.95, 0.01),
-      fCyl(0.1, 0.1, 0.05, 0x222222, -0.24, 0, 0.36, 8), fCyl(0.1, 0.1, 0.05, 0x222222, 0.24, 0, 0.36, 8)]),
-    // a Little Free Library: a book box with a gabled roof and a glass door (+z) on a post
-    library: mergeGeometries([
-      fBox(0.1, 1.05, 0.1, 0x5e4630, 0, 0, 0), fBox(0.3, 0.04, 0.3, 0x5e4630, 0, 1.0, 0),
-      fBox(0.58, 0.46, 0.42, 0xa8412f, 0, 1.04, 0), fBox(0.62, 0.03, 0.46, 0xefe9dc, 0, 1.02, 0),
-      fBox(0.4, 0.3, 0.02, 0x9fb7c4, 0, 1.12, 0.215), fBox(0.46, 0.03, 0.03, 0xefe9dc, 0, 1.42, 0.215),
-      fBox(0.03, 0.06, 0.03, 0xd4b24a, 0.15, 1.26, 0.235),
-      furnPart(new THREE.CylinderGeometry(0.3, 0.3, 0.42, 3).rotateX(Math.PI / 2).rotateZ(Math.PI).scale(1.12, 0.6, 1), 0xa8412f, 0, 1.59, 0),
-      furnPart(new THREE.BoxGeometry(0.44, 0.03, 0.52), 0x3b3633, -0.15, 1.65, 0, 0, 0.75),
-      furnPart(new THREE.BoxGeometry(0.44, 0.03, 0.52), 0x3b3633, 0.15, 1.65, 0, 0, -0.75)
-    ])
-  };
+  const fineFurniture = TIER.name === 'full' || TIER.name === 'light';
+  const park = parkFixtures(cityUniforms, fineFurniture);
+  const FURN_SHAPES = park.shapes;
   // kinds as build-street-furniture.py numbers them, with their footprints (w along x, d along z)
   const FURN_KINDS = [['bench', 1.9, 0.6], ['trash', 0.6, 0.6], ['table', 1.9, 1.6], ['grill', 0.7, 0.5],
-    ['fountain', 0.6, 0.6], ['rack', 1.4, 0.8], ['shelter', 7.6, 6.2], ['mailbox', 0.6, 0.55], ['flagpole', 0.5, 0.5],
+    ['fountain', 0.6, 0.6], ['rack', 1.4, 0.8], null, ['mailbox', 0.6, 0.55], ['flagpole', 0.5, 0.5],
     ['recycling', 0.6, 0.7]];
   const furnMatrices = Object.fromEntries(Object.keys(FURN_SHAPES).map((k) => [k, []]));
-  const furnSites = Object.fromEntries(FURN_KINDS.map(([k]) => [k, []])); // where each stands, in the order of its instance
-  const putFurniture = (kind, x, z, yaw, w, d) => {
-    dummy.position.set(x, FURN_LAWN, z);
+  const furnSites = Object.fromEntries(Object.keys(FURN_SHAPES).map(k => [k, []])); // where each stands, in the order of its instance
+  const frames = Object.fromEntries(Object.keys(park.shapes).map(k => [k, []]));
+  const standOn = (x, z) => {
+    const h = groundHeight(x, z) + blockLift(x, z, paved), trail = b2bTop(x, z);
+    return trail > h && trail < h + .42 ? trail : h;
+  };
+  const slabSurface = (x, z) => groundHeight(x, z) + PAD_LIFT;
+  const putFurniture = (kind, x, z, yaw, w, d, padPosition = null) => {
+    const frame = anchorFrame(kind, x, z, yaw, groundHeight(x, z), padPosition ? slabSurface : standOn);
+    if (padPosition) frame.padPosition = padPosition;
+    frames[kind].push(frame);
+    dummy.position.set(x, frame.lift, z);
     dummy.rotation.set(0, yaw, 0);
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
     furnMatrices[kind].push(dummy.matrix.clone());
-    furnSites[kind]?.push({ x, z, yaw });
+    furnSites[kind].push({ x, z, yaw, baseY: frame.y });
     const c = Math.abs(Math.cos(yaw)), s = Math.abs(Math.sin(yaw));
     addFootprint(x, z, w * c + d * s, w * s + d * c, true);
   };
@@ -1025,7 +1003,6 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   // Hydrants: each where the city mapped it, moved out of the street onto the curb's edge when the map's point is a
   // little off it, and turned with its pumper nozzle toward the nearest street
   const HY = streetFurniture?.hydrants || [];
-  const hydrantSites = []; // where each stands, in the order of its instance
   const curbSearch = [];
   for (let r = 0.75; r <= 8; r += 0.75) for (let k = 0; k < 12; k++) curbSearch.push([r, (k / 12) * Math.PI * 2]);
   const towardStreet = (x, z) => {
@@ -1042,57 +1019,147 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
     }
     // the pumper nozzle points along local +z: turn it to face the street
     const a = towardStreet(x, z);
-    dummy.position.set(x, 0.2, z);
-    dummy.rotation.set(0, Math.PI / 2 - a, 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    furnMatrices.hydrant.push(dummy.matrix.clone());
-    hydrantSites.push({ x, z });
-    addFootprint(x, z, 0.4, 0.4, true);
+    putFurniture('hydrant', x, z, Math.PI / 2 - a, .4, .4);
   }
 
   // Park amenities: benches, trash cans, picnic tables, grills, drinking fountains, bike racks and picnic shelters, and
   // OpenStreetMap's mailboxes, flagpoles and recycling carts
-  const AM = streetFurniture?.amenities || [];
+  // For an unknown yaw (9) face a nearby street, else keep a stable
+  // heading through the shoreline correction and subsequent reloads.
+  const orient = (x, z) => isOnCurbIsland(x, z, 0) ? Math.PI / 2 - towardStreet(x, z)
+    : (Math.abs(Math.sin(x * 12.9898 + z * 78.233) * 43758.5453) % 1) * Math.PI * 2;
+  const AM = settleParkSeats(streetFurniture?.amenities || [], groundHeight, riverDepth, waterLevel,
+    blockAt, trailGrid(TRAILS).clearance, orient);
   for (let i = 0; i < AM.length; i += 4) {
     const x = AM[i], z = AM[i + 1], kind = FURN_KINDS[AM[i + 2]];
-    if (!kind || !blockAt(x, z)) continue; // a point in a street is a slip of the map
+    if (!kind || dogParkFixture(x, z) || !blockAt(x, z)) continue; // a point in a street is a slip of the map
     // (Lamp: nor one under a field's bleachers (bleachers.js `keepOut`), where the map's bench or table is the stand's
     // own seating: Allmendinger Park's ball field)
     if (keepOut.some((b) => x > b.minX - 2.5 && x < b.maxX + 2.5 && z > b.minZ - 2.5 && z < b.maxZ + 2.5)) continue;
-    // one whose way the map doesn't say (OpenStreetMap's, yaw 9): on a sidewalk it faces the street, in a park as it falls
-    let yaw = AM[i + 3];
-    if (yaw === 9) yaw = isOnCurbIsland(x, z, 0) ? Math.PI / 2 - towardStreet(x, z) : (Math.abs(Math.sin(x * 12.9898 + z * 78.233) * 43758.5453) % 1) * Math.PI * 2;
+    const yaw = AM[i + 3];
     putFurniture(kind[0], x, z, yaw, kind[1], kind[2]);
   }
   // Little Free Libraries, where OpenStreetMap has them, turned to face the nearest street
+  // Use the existing cedar benches, ground anchors, seating and shadows.
+  for (const site of DOG_PARKS) {
+    for (const [x, z, yaw] of site.benches) putFurniture('bench', x, z, yaw, 1.9, .6);
+  }
+
   const LIB = streetFurniture?.libraries || [];
   for (let i = 0; i < LIB.length; i += 2) {
     const x = LIB[i], z = LIB[i + 1];
     if (!blockAt(x, z)) continue;
-    dummy.position.set(x, FURN_LAWN - 0.04, z);
-    dummy.rotation.set(0, Math.PI / 2 - towardStreet(x, z), 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    furnMatrices.library.push(dummy.matrix.clone());
-    addFootprint(x, z, 0.6, 0.6, true);
+    putFurniture('library', x, z, Math.PI / 2 - towardStreet(x, z), .6, .6);
   }
-  // only the shelters cast shadows: a bench's or a hydrant's is too small to be worth its draws in every cascade
-  let hydrantMesh = null;
-  const furnMeshes = {};
-  for (const k of Object.keys(FURN_SHAPES)) {
-    const inst = addMatrixArrayInstanced(FURN_SHAPES[k], furnMat, furnMatrices[k], k === 'shelter');
-    if (k === 'hydrant') hydrantMesh = inst;
-    furnMeshes[k] = inst;
-    if (inst) {
-      inst.userData.cullDistance = k === 'shelter' ? 500 : 280;
-      if (k !== 'shelter') inst.receiveShadow = true;
+  // Each surveyed roof has a different span. Keep the pad static
+  // and let all the columns move together if one of them is hit.
+  const shelters = [];
+  if (pavilions.length) {
+    const material = parkFinish(cityUniforms, park.art.map, fineFurniture, true);
+    for (const site of pavilions) {
+      const { x, z, angle, posts, world, tables } = site;
+      const { pad, canopy, base, lamps } = pavilionModel(site, groundHeight, fineFurniture, park.art, cityGround()?.core);
+      // Reuse the street's existing pool of nearby lights so the
+      // lanterns also illuminate people walking under the roof.
+      for (const [u, h] of lamps) {
+        const [a, b] = world(u, 0);
+        streetPointSites.push({ x: a, y: h, g: base, z: b, color: 0xffd69a, intensity: 19, dist: 5.8 });
+      }
+      const matrix = new THREE.Matrix4().makeRotationY(angle).setPosition(x, base - groundHeight(x, z), z);
+      const frame = { feet: [0, 0, 0, 0], y: base, seed: Math.abs(Math.sin(x)) };
+      function element(geo, roof) {
+        fitSupports(geo, [frame]);
+        const mesh = addMatrixArrayInstanced(geo, material, [matrix], roof);
+        mesh.name = roof ? 'PicnicPavilion' : 'PavilionPad';
+        mesh.receiveShadow = true;
+        mesh.userData.cullDistance = 510;
+        return mesh;
+      }
+      element(pad, false);
+      const roof = element(canopy, true);
+      const columns = posts.map(([u, v]) => world(u, v));
+      shelters.push({ roof, columns, height: site.eave + site.rise });
+      for (const [a, b] of columns) addFootprint(a, b, .41, .41, true);
+      for (const [u, v] of tables) {
+        const [a, b] = world(u, v);
+        putFurniture('table', a, b, angle, 1.9, 1.6, [u, v]);
+      }
     }
   }
+
+  // Use the distant silhouettes to cast the little shadows under the fixtures.
+  const furnMeshes = {};
+  for (const k of Object.keys(FURN_SHAPES)) {
+    const geo = FURN_SHAPES[k];
+    fitSupports(geo, frames[k]);
+    const inst = addMatrixArrayInstanced(geo, park.material, furnMatrices[k]);
+    furnMeshes[k] = inst;
+    if (inst) {
+      inst.userData.cullDistance = 280;
+      detailRange(inst, park.far[k], fineFurniture ? 43 : 27);
+    }
+  }
+
+  // Lamp: the flagpoles' American flags, cloth flown by the wind the trees feel (tsl-materials.js treeWind, KARB's
+  // report), as the golf pins' are (golf.js): out from the pole downwind and snapping in a strong wind, rippling in a
+  // breeze, hanging down the pole in still air, its ripples running out to the free end, each flag in its own time.
+  // Each flag's copy is only moved, never turned (the cloth is laid out in the world's directions from its pole's top);
+  // a pole knocked over carries its flag's top down with it (`flagPosed`)
+  const FLAG_W = 1.55, FLAG_H = 0.9, FLAG_TOP = 9.1;
+  let flagMesh = null;
+  if (furnSites.flagpole.length) {
+    const geo = new THREE.PlaneGeometry(FLAG_W, FLAG_H, 24, 10).translate(FLAG_W / 2 + 0.05, FLAG_TOP - FLAG_H / 2, 0);
+    const mat = new THREE.MeshStandardNodeMaterial({ roughness: 0.85, side: THREE.DoubleSide });
+    const d = uv().x, v = uv().y, h = positionGeometry.y.sub(FLAG_TOP);
+    // stars and stripes: thirteen stripes, red top and bottom; the blue canton over the top seven, its stars in rows
+    const stripe = mod(floor(v.mul(13)), 2);
+    const canton = step(d, 0.4).mul(step(6 / 13, v));
+    const cell = fract(vec2(d.div(0.4).mul(6), v.sub(6 / 13).div(7 / 13).mul(5)));
+    const star = float(1).sub(step(0.2, length(cell.sub(0.5))));
+    mat.colorNode = mix(mix(color(0xb22234), color(0xf4f2ee), stripe), mix(color(0x3c3b6e), color(0xf4f2ee), star), canton);
+    const along = d.mul(FLAG_W);
+    const speed = treeWind.strength.sub(0.2).mul(5.5).max(0);
+    const fly = clamp(speed.div(6), 0.04, 1);
+    const ph = instanceIndex.toFloat().mul(2.399);
+    const gust = sin(time.mul(0.6).add(ph)).mul(0.5).add(0.5);
+    const lift = fly.mul(gust.mul(0.25).add(0.75));
+    const droop = float(1).sub(lift).mul(1.45).mul(d.mul(0.7).add(0.3));
+    const out = along.mul(droop.cos()), down = along.mul(droop.sin());
+    const hn = h.div(FLAG_H);
+    const amp = mix(float(0.09), float(0.2), fly), freq = mix(float(2), float(7), fly);
+    const ph1 = time.mul(freq).add(ph).sub(d.mul(8)), ph2 = time.mul(freq.mul(1.63)).add(ph.mul(1.7)).sub(d.mul(13)).add(hn.mul(5));
+    const wave = sin(ph1).mul(amp).add(sin(ph2).mul(amp.mul(0.35))).mul(d);
+    const slope = sin(ph1).mul(amp).add(cos(ph1).mul(amp).mul(-8).mul(d))
+      .add(sin(ph2).mul(amp.mul(0.35)).add(cos(ph2).mul(amp.mul(0.35)).mul(-13).mul(d))).div(FLAG_W);
+    const wx = treeWind.dir.x, wz = treeWind.dir.y;
+    const pin = positionLocal.sub(positionGeometry);
+    mat.positionNode = pin.add(vec3(wx.mul(out.add(0.05)).sub(wz.mul(wave)), float(FLAG_TOP).add(h).sub(down), wz.mul(out.add(0.05)).add(wx.mul(wave))));
+    const across = vec3(wz.negate(), 0, wx), downwind = vec3(wx, 0, wz);
+    const n = varying(normalize(across.sub(downwind.mul(slope)).add(vec3(0, droop.sin().mul(0.4), 0))));
+    mat.normalNode = transformNormalToView(frontFacing.select(n, n.negate()));
+    const at = furnMatrices.flagpole.map((m) => new THREE.Matrix4().makeTranslation(m.elements[12], m.elements[13], m.elements[14]));
+    flagMesh = addMatrixArrayInstanced(geo, mat, at, false);
+    flagMesh.name = 'Flags';
+    flagMesh.frustumCulled = false; // (the cloth is placed in its shader, past the plane's own bounds)
+    flagMesh.userData.cullDistance = 280;
+  }
+  const _flagM = new THREE.Matrix4(), _flagP = new THREE.Vector3();
+  const flagPosed = (i) => {
+    let base = null;
+    return (turn) => {
+      if (!flagMesh) return;
+      if (!base) { base = new THREE.Vector3(); flagMesh.getMatrixAt(i, _flagM); base.setFromMatrixPosition(_flagM); }
+      _flagP.set(base.x, base.y + FLAG_TOP, base.z).applyMatrix4(turn);
+      _flagM.makeTranslation(_flagP.x, _flagP.y - FLAG_TOP, _flagP.z);
+      flagMesh.setMatrixAt(i, _flagM);
+      flagMesh.instanceMatrix.needsUpdate = true;
+    };
+  };
 
   // Courts and fields: tennis, basketball, pickleball and volleyball courts and soccer fields, each painted on its
   // own surface (OpenStreetMap's pitches), with nets, hoops and goals; laid on the ground's slope as one mesh
   const CT = streetFurniture?.courts || [];
+  const hoops = [], nets = [];
   if (CT.length) {
     const pos = [], col = [];
     let cx = 0, cz = 0, ux = 1, uz = 0;
@@ -1131,102 +1198,12 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
         for (const k of [0, 2, 1, 0, 3, 2]) { pos.push(...v[f[k]]); col.push(tmpC.r, tmpC.g, tmpC.b); }
       }
     };
-    // shapes from three.js geometries, placed in the court's frame by `m` (a along x, up y, b along z)
-    const frame = new THREE.Matrix4(), place = new THREE.Matrix4(), v3 = new THREE.Vector3();
-    const shape = (geo, m, hex) => {
-      tmpC.set(hex);
-      const flat = geo.index ? geo.toNonIndexed() : geo, P = flat.attributes.position;
-      place.multiplyMatrices(frame, m);
-      for (let k = 0; k < P.count; k++) {
-        v3.fromBufferAttribute(P, k).applyMatrix4(place);
-        pos.push(v3.x, v3.y, v3.z); col.push(tmpC.r, tmpC.g, tmpC.b);
-      }
-      if (flat !== geo) flat.dispose();
-    };
-    const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), S = new THREE.Vector3(), T = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0), D = new THREE.Vector3();
-    // a round bar of radius r from (a0, y0, b0) to (a1, y1, b1) in the court's frame
-    const pipeGeo = new THREE.CylinderGeometry(1, 1, 1, 10, 1, true);
-    const pipe = (a0, y0, b0, a1, y1, b1, r, hex) => {
-      D.set(a1 - a0, y1 - y0, b1 - b0);
-      const len = D.length();
-      if (len < 1e-4) return;
-      Q.setFromUnitVectors(UP, D.multiplyScalar(1 / len));
-      M.compose(T.set((a0 + a1) / 2, FURN_LAWN + (y0 + y1) / 2, (b0 + b1) / 2), Q, S.set(r, len, r));
-      shape(pipeGeo, M, hex);
-    };
-    const boxGeo = new THREE.BoxGeometry(1, 1, 1);
-    const box = (a, y, b, la, h, lb, hex) => { M.compose(T.set(a, FURN_LAWN + y, b), Q.identity(), S.set(la, h, lb)); shape(boxGeo, M, hex); };
-    const rimGeo = new THREE.TorusGeometry(0.2286, 0.011, 6, 28).rotateX(Math.PI / 2);
-    const POLE = 0x4d5257, BOARD = 0xeceae4, ORANGE = 0xe0601e, NET = 0xeeeeea;
-    // An outdoor hoop at the court's end `base` (e: which way is out): a gooseneck post a little behind the baseline,
-    // bent forward over it to the back of the board, braced; a 1.83 x 1.07 m board with its face 1.22 m in from the
-    // baseline, bottom edge at 2.9 m, a border and shooting square painted on it; an orange rim at 10 ft (3.05 m) on a
-    // bracket, and a white chain-diamond net hanging from it
-    const hoop = (base, e) => {
-      const ap = base + e * 0.75, face = base - e * 1.22, back = face + e * 0.04;
-      // the post, its bend over the baseline, and a brace
-      pipe(ap, 0, 0, ap, 2.55, 0, 0.057, POLE);
-      pipe(ap, 2.55, 0, ap - e * 0.35, 3.05, 0, 0.057, POLE);
-      pipe(ap - e * 0.35, 3.05, 0, back + e * 0.12, 3.45, 0, 0.05, POLE);
-      pipe(ap, 1.9, 0, ap - e * 0.75, 3.02, 0, 0.03, POLE);
-      box(back + e * 0.07, 3.43, 0, 0.12, 0.6, 0.5, POLE); // mounting plate
-      box(ap, 0.1, 0, 0.3, 0.2, 0.3, 0x8a8c8e); // footing
-      // the board: a thin slab, its painted border and shooting square standing just proud of its face
-      box(face + e * 0.02, 3.435, 0, 0.04, 1.07, 1.83, BOARD);
-      const f = face - e * 0.003;
-      const paint = (y, b, h, w) => box(f, y, b, 0.004, h, w, ORANGE);
-      paint(3.94, 0, 0.05, 1.83); paint(2.925, 0, 0.05, 1.83); paint(3.435, 0.89, 1.07, 0.05); paint(3.435, -0.89, 1.07, 0.05);
-      paint(3.48, 0, 0.05, 0.61); paint(3.075, 0, 0.05, 0.61); paint(3.2775, 0.28, 0.455, 0.05); paint(3.2775, -0.28, 0.455, 0.05);
-      // the rim on its bracket
-      const rc = face - e * (0.15 + 0.2286);
-      box(face - e * 0.08, 3.03, 0, 0.16, 0.05, 0.2, ORANGE);
-      M.compose(T.set(rc, FURN_LAWN + 3.05, 0), Q.identity(), S.set(1, 1, 1)); shape(rimGeo, M, ORANGE);
-      // the net: twelve cords round the rim, crossing in diamonds down to a narrower bottom
-      const ring = (k, lv) => {
-        const y = 3.05 - lv * 0.14, r = 0.225 - lv * 0.03, t = (k + (lv % 2) * 0.5) / 12 * Math.PI * 2;
-        return [rc + Math.cos(t) * r, y, Math.sin(t) * r];
-      };
-      for (let lv = 0; lv < 3; lv++) {
-        for (let k = 0; k < 12; k++) {
-          const p = ring(k, lv), q0 = ring(k, lv + 1), q1 = ring(k - 1, lv + 1);
-          pipe(p[0], p[1], p[2], q0[0], q0[1], q0[2], 0.006, NET);
-          pipe(p[0], p[1], p[2], q1[0], q1[1], q1[2], 0.006, NET);
-        }
-      }
-    };
-    // A net across the court at a = 0 from b = -half to half: posts at each end, the mesh hanging between them from
-    // `edge` at the posts to `mid` at the middle (a tennis net's sag), from `y0` up, with a white band along its top
-    // and, where it sags, a white strap holding its middle down. The mesh itself is its own see-through draw (netPos,
-    // drawn with a cord pattern below); the band, strap and posts are part of the courts' mesh
-    const netPos = [], netUv = [];
-    const NET_SEG = 12;
-    const net = (half, edge = 1.07, mid = 0.914, y0 = 0, posts = true) => {
-      const top = (t) => y0 + mid + (edge - mid) * t * t; // t: 0 middle to 1 at a post
-      for (let k = 0; k < NET_SEG; k++) {
-        const b0 = -half + 2 * half * k / NET_SEG, b1 = -half + 2 * half * (k + 1) / NET_SEG;
-        const t0 = Math.abs(b0) / half, t1 = Math.abs(b1) / half, h0 = top(t0), h1 = top(t1);
-        // the mesh, from just above the ground (or y0) to under the band
-        const lo = y0 + (y0 > 0 ? 0 : 0.04);
-        const w = frame.elements, P = (b, y) => [w[12] + w[8] * b, FURN_LAWN + y, w[14] + w[10] * b];
-        const q = [P(b0, lo), P(b1, lo), P(b1, h1 - 0.05), P(b0, h0 - 0.05)];
-        const u = [[b0 + half, lo], [b1 + half, lo], [b1 + half, h1 - 0.05], [b0 + half, h0 - 0.05]];
-        for (const i of [0, 1, 2, 0, 2, 3]) { netPos.push(...q[i]); netUv.push(u[i][0], u[i][1]); }
-        // the band over it, both faces
-        const bm = (b0 + b1) / 2, hm = (h0 + h1) / 2;
-        D.set(0, h1 - h0, b1 - b0);
-        Q.setFromUnitVectors(Z1, D.clone().normalize());
-        M.compose(T.set(0, FURN_LAWN + hm - 0.025, bm), Q, S.set(0.02, 0.06, D.length() + 0.01));
-        shape(boxGeo, M, 0xf2f2ee);
-      }
-      if (mid < edge - 0.05) box(0, y0 + mid / 2, 0, 0.012, mid, 0.05, 0xf2f2ee); // centre strap
-      if (posts) for (const sb of [-1, 1]) pipe(0, 0, sb * (half + 0.05), 0, y0 + edge + 0.04, sb * (half + 0.05), 0.04, 0x2e4636);
-    };
-    const Z1 = new THREE.Vector3(0, 0, 1);
+    const net = (half, edge, mid, low = .04) =>
+      nets.push({ x: cx, z: cz, ux, uz, half, edge, mid, low, lift: FURN_LAWN + .032 });
     for (let i = 0; i < CT.length; i += 6) {
       const sport = CT[i];
       cx = CT[i + 1]; cz = CT[i + 2]; ux = Math.cos(CT[i + 3]); uz = Math.sin(CT[i + 3]);
       const L = CT[i + 4], W = CT[i + 5], hl = L / 2, hw = W / 2;
-      frame.set(ux, 0, -uz, cx, 0, 1, 0, 0, uz, 0, ux, cz, 0, 0, 0, 1);
       if (sport === 0) { // tennis: green apron, blue court
         const s = Math.min(1, (L - 2) / 23.77, (W - 1) / 10.97), a = 11.885 * s, b = 5.485 * s, bs = 4.115 * s, sv = 6.4 * s;
         quad(-hl, hl, -hw, hw, FURN_LAWN + 0.02, 0x3f6e4c);
@@ -1248,7 +1225,8 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
           arc(k, 0, 1.8 * s, e > 0 ? Math.PI / 2 : -Math.PI / 2, e > 0 ? Math.PI * 1.5 : Math.PI / 2, 0xf2f2ee, 10);
           const rim = base - e * 1.6 * s;
           arc(rim, 0, tp, e > 0 ? Math.PI / 2 + 0.25 : -Math.PI / 2 + 0.25, e > 0 ? Math.PI * 1.5 - 0.25 : Math.PI / 2 - 0.25, 0xf2f2ee, 18);
-          hoop(base, e);
+          const foot = base + e * .75;
+          hoops.push({ x: cx + ux * foot, z: cz + uz * foot, yaw: Math.atan2(-e * ux, -e * uz), lift: FURN_LAWN + .02 });
         }
       } else if (sport === 2) { // pickleball
         const s = Math.min(1, (L - 1) / 13.41, (W - 1) / 6.1), a = 6.705 * s, b = 3.05 * s, kz = 2.13 * s;
@@ -1261,8 +1239,7 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
         const s = Math.min(1, (L - 1) / 16, (W - 1) / 8), a = 8 * s, b = 4 * s;
         quad(-hl, hl, -hw, hw, FURN_LAWN + 0.02, 0xd8c28e);
         rect(-a, a, -b, b, 0x2f6fb0);
-        net(b + 0.5, 1.43, 1.43, 1.0, false);
-        pipe(0, 0, -b - 0.5, 0, 2.5, -b - 0.5, 0.05, 0x8d9095); pipe(0, 0, b + 0.5, 0, 2.5, b + 0.5, 0.05, 0x8d9095);
+        net(b + .5, 2.43, 2.43, 1);
       } else if (sport === 4 && L > 30) { // soccer: the field's lines on its grass, a goal at each end
         const a = hl - 1.5, b = hw - 1.5, pd = Math.min(16.5, L * 0.15), pw = Math.min(20.15, b * 0.6), gw = Math.min(3.66, b * 0.18);
         quad(-hl, hl, -hw, hw, FURN_LAWN + 0.015, 0x5a8a40);
@@ -1287,23 +1264,6 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
     courts.name = 'ParkCourts';
     courts.receiveShadow = true;
     group.add(courts);
-    // the nets' mesh: dark cords in a 4.5 cm square weave, see-through between them, the weave's cords kept a pixel
-    // wide (fwidth) and faded to the weave's average shade where the squares get smaller than a pixel
-    if (netPos.length) {
-      const ng = new THREE.BufferGeometry();
-      ng.setAttribute('position', new THREE.Float32BufferAttribute(netPos, 3));
-      ng.setAttribute('uv', new THREE.Float32BufferAttribute(netUv, 2));
-      ng.computeVertexNormals();
-      const netMat = new THREE.MeshStandardNodeMaterial({ color: 0x141517, roughness: 0.9, side: THREE.DoubleSide, transparent: true, depthWrite: false });
-      const cell = uv().div(0.045), fw = fwidth(cell).max(1e-4);
-      const g2 = abs(fract(cell.sub(0.5)).sub(0.5)).div(fw); // distance to the nearest cord, in pixels
-      const cord = float(1).sub(min(g2.x, g2.y).min(1));
-      const tiny = smoothstep(0.3, 0.9, max(fw.x, fw.y)); // squares under a pixel or so: the weave's average
-      netMat.opacityNode = mix(cord.mul(0.95), float(0.45), tiny);
-      const nets = new THREE.Mesh(ng, netMat);
-      nets.name = 'ParkCourtNets';
-      group.add(nets);
-    }
   }
 
   // USPS blue mailboxes along the curbs
@@ -1327,6 +1287,7 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   mailboxInst.instanceMatrix.needsUpdate = true;
   group.add(mailboxInst);
 
+  await nextTask();
   // =========================================================================
   // 7. LUSH TREES: PARKS & PLAZAS, CENTRAL PARK WOODLANDS, AVENUE & CROSS-STREET TREES
   //    London planes, honey locusts & American elms (one unified trunk + crown instanced mesh per species & band)
@@ -1443,7 +1404,10 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   }
 
   // B5. The squares, the other parks & the plazas (sites laid out by city-grid.js)
-  for (const s of parkTreeSites || []) treePositions.push(s);
+  for (const s of parkTreeSites || []) {
+    if (s.likeStreet && !s.height && campusGrounds(s.x, s.z)) continue;
+    treePositions.push(s);
+  }
 
   // B6. The drafted houses' yard trees (drafted-yards.js), as Open Facades saw them in the street photos: the canopy's
   // fill trees close to one are left out, since the canopy data saw the same tree from above
@@ -1520,6 +1484,9 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
     keepWhere(treePositions, (t) => !under(t));
   }
   const keptTrees = dropCanopyFill(treePositions);
+  const campus = campusTrees(sidewalkTreePositions, yardTrees, champions,
+    (x, z) => blockAt(x, z) && isClearOfPoles(x, z, 1.5));
+  keptTrees.push(...campus);
   keptTrees.push(...champions);
   // Lamp: none on the Border to Border Trail (b2b-route.js): a tree whose trunk stands within its half width and 0.6 m
   // of its line is taken off it: a real one (surveyed, a champion, an Open Facades yard tree) stepped just clear of its
@@ -1538,12 +1505,29 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
     return true;
   });
   log(`[trees] off the Border to Border Trail: ${offTrail} left out, ${steppedOff} stepped clear of it`);
+  // Keep the actual trunks outside the pavilions and railway
+  // loading gauge. The canopy can cross the edges of either.
+  const { top: pavilionTop, clear: clearOfShelters } = pavilionIndex(pavilions);
+  keepWhere(keptTrees, t => t.champion || (!skatePark?.keepOut(t.x, t.z, 1.1) && clearOfShelters(t.x, t.z, 1.33)));
+  const beforeRail = keptTrees.length;
+  keepWhere(keptTrees, t => t.champion || !nearTrack(t.x, t.z, 2.55));
+  log(`[trees] ${beforeRail - keptTrees.length} trunks kept off the railway`);
+  const { clearance } = trailGrid(TRAILS);
+  const beforeWalks = keptTrees.length;
+  keepWhere(keptTrees, pathTreeFilter(clearance, trailGrid(HIKING_PATHS).clearance, TREE_SPECIES, (x, z) => {
+    if (!blockAt(x, z) || nearTrack(x, z, 2.55) || !clearOfShelters(x, z, 1.33) || riverDepth(x, z) > .05) return false;
+    const b = b2bNearest(x, z, 4, true);
+    return !b || b.d >= (b.way.width || B2B_TREAD) / 2 + .6;
+  }));
+  log(`[trees] ${beforeWalks - keptTrees.length} fill trees kept off park paths`);
   // every tree's crown from above (x, z, radius), for the town's picture under the far ground (outskirts.js paintTown)
+  keepWhere(keptTrees, t => t.champion || !dogParkFixture(t.x, t.z));
   const canopy = new Float32Array(keptTrees.length * 3);
   keptTrees.forEach((t, i) => {
     canopy[i * 3] = t.x; canopy[i * 3 + 1] = t.z;
     canopy[i * 3 + 2] = t.spread ? t.spread * 0.5 : Math.max(2.5, (t.height || 11 * (t.scale ?? 1)) * 0.3);
   });
+  await nextTask();
   const treeField = createTreeField(scene, keptTrees, colliders,
     { stream: TIER.stream, at: TIER.stream ? groundStreamCenter() : null });
   group.add(treeField.group);
@@ -1552,13 +1536,15 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   if (TIER.name === 'phone' && TIER.stream && parkTreeSites) parkTreeSites.length = 0;
   // the drafted houses' shrubs and hedges, in the trees' own leaves
   if (draftedYard.length) group.add(createShrubs(treeField, yardLeaves(draftedYard)));
+  let understory;
   // Lamp: the understory of the mapped woods (OpenStreetMap's woods, yards.js woodsTrees kind 0): a bush or a clump of
   // saplings beside three in four of their trees, drawn only within 160 m, so a wood reads as a thicket from its road
   if (TIER.name !== 'phone') {
+    await nextTask();
     const W = woodsTrees(), bushes = [], floor = [];
     const greens = [0x3d5c2a, 0x4a6a30, 0x557236, 0x3a5528, 0x5e7a3a];
     // (Lamp: a wood's tree has its brush: a bush or a clump of saplings, and a second, smaller one round it from the
-    // first in most, and the floor of leaves and brush under it, not the mown lawn: woodsFloor below)
+    // first in most, and the floor of leaves and brush under it, not the mown lawn: bakeWoodsFloor below)
     const brush = (x0, z0, r, second) => {
       for (let k = 0; k < (second ? 2 : 1); k++) {
         const a = r * 40 + k * 2.4, d = 1.6 + ((r * 7.3 + k * 0.37) % 1) * 2.6, x = x0 + Math.cos(a) * d, z = z0 + Math.sin(a) * d;
@@ -1571,7 +1557,7 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
       if (W[i + 2] !== 0) continue;
       const x0 = W[i], z0 = W[i + 1];
       const r = Math.abs(Math.sin(x0 * 12.9898 + z0 * 78.233) * 43758.5453) % 1;
-      floor.push(x0, z0, r);
+      floor.push(x0, z0);
       if (r > 0.85) continue;
       brush(x0, z0, r, r < 0.6);
     }
@@ -1598,7 +1584,8 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
     // out (most of Washtenaw's and Eisenhower's edges have a tree or two to 1,000 m²), there's nothing to put one by)
     const fill = [], FC = 10, fillCells = new Map();
     for (let i = 0; i < W.length; i += 3) {
-      if (W[i + 2] === 0) continue;
+      // Keep woodland undergrowth off the mown campus lawns.
+      if (W[i + 2] === 0 || campusGrounds(W[i], W[i + 1])) continue;
       const t = { x: W[i], z: W[i + 1] }, k = Math.floor(t.x / FC) + ',' + Math.floor(t.z / FC);
       fill.push(t);
       if (!fillCells.has(k)) fillCells.set(k, []);
@@ -1625,16 +1612,22 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
         for (const o of fillCells.get((cx + a) + ',' + (cz + c)) || []) if (o !== t && (o.x - t.x) ** 2 + (o.z - t.z) ** 2 < 100 && ++n >= 3) break;
       }
       if (n < 3 || nearBuilding(t.x, t.z)) continue;
-      floor.push(t.x, t.z, r);
+      floor.push(t.x, t.z);
       if (r > 0.85) continue;
       brush(t.x, t.z, r, r < 0.5);
       wildLots++;
     }
+    await nextTask();
+    keepWhere(bushes, (b) => clearance(b.x, b.z) >= Math.max(b.w, b.len) / 2 + 0.15);
     // (Lamp: none on the Border to Border Trail: a bush whose spread reaches within 0.4 m of its tread's edge is left
     // out, as the trees beside it are stepped off it above)
     let offPath = 0;
     keepWhere(bushes, (b) => {
       const reach = Math.max(b.w, b.len) / 2;
+      // A dry tree can scatter its understory several metres into
+      // navigable water. Check each root, keeping the shallow bank.
+      if (riverDepth(b.x, b.z) > .45) return false;
+      if (skatePark?.keepOut(b.x, b.z, reach) || !clearOfShelters(b.x, b.z, reach) || nearTrack(b.x, b.z, reach + 1.86)) return false;
       const n = b2bNearest(b.x, b.z, reach + B2B_TREAD + 2, true);
       if (!n || n.d >= (n.way.width || B2B_TREAD) / 2 + reach + 0.4) return true;
       offPath++;
@@ -1643,65 +1636,18 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
     if (offPath) log(`[trees] understory: ${offPath} bushes kept off the Border to Border Trail`);
     log(`[trees] understory: ${bushes.length} bushes, ${wildLots} of them in the canopy's own woods away from buildings`);
     if (bushes.length) {
-      const under = createShrubs(treeField, { bushes });
-      under.name = 'WoodsUnderstory';
-      under.traverse((o) => { if (o.isInstancedMesh) { o.userData.cullDistance = 160; o.castShadow = false; } });
-      group.add(under);
+      understory = createShrubs(treeField, { bushes, wild: true });
+      understory.name = 'WoodsUnderstory';
+      understory.traverse((o) => { if (o.isInstancedMesh) { o.userData.cullDistance = 160; o.castShadow = false; } });
+      group.add(understory);
       console.info(`[streetDetails] ${bushes.length} bushes under the woods`);
     }
-    if (floor.length) group.add(woodsFloor(floor));
+    bakeWoodsFloor(floor);
   }
   sidewalkTreePositions = sidewalkTreePositions.filter((t) => treeField.sites.has(t));
   console.info(`[streetDetails] ${treeField.stats.trees} trees (${sidewalkTreePositions.length} street trees)`);
 
-  const grateMat = createTreeGrateMaterial();
-  const pitCurbMat = new THREE.MeshStandardNodeMaterial({ color: 0x484642, roughness: 0.88 });
-  const pitSoilMat = new THREE.MeshStandardNodeMaterial({ color: 0x241c14, roughness: 0.96 });
-
-  // Curbside tree pit surrounds & dark soil beds, with concentric cast-iron grates on the Midtown avenues
-  // (pits run along the curb: t.pitRot = PI/2 on cross streets)
-  const pitCurbGeo = new THREE.BoxGeometry(1.7, 0.22, 2.6);
-  const pitSoilGeo = new THREE.BoxGeometry(1.35, 0.23, 2.25);
-  const pitGrateGeo = new THREE.RingGeometry(0.24, 0.82, 12, 1).rotateX(-Math.PI / 2);
-  const pittedTrees = sidewalkTreePositions.filter((t) => !t.noPit); // Lamp: tree-lawn trees stand in grass
-  const gratedTrees = pittedTrees.filter((t) => t.grate !== false);
-
-  const pitCurbInst = new THREE.InstancedMesh(pitCurbGeo, pitCurbMat, Math.max(1, pittedTrees.length));
-  const pitSoilInst = new THREE.InstancedMesh(pitSoilGeo, pitSoilMat, Math.max(1, pittedTrees.length));
-  pitCurbInst.count = pitSoilInst.count = pittedTrees.length;
-  const pitGrateInst = new THREE.InstancedMesh(pitGrateGeo, grateMat, Math.max(1, gratedTrees.length));
-  pitCurbInst.receiveShadow = true;
-  pitSoilInst.receiveShadow = true;
-  pitGrateInst.receiveShadow = true;
-  pitGrateInst.count = gratedTrees.length;
-
-  pittedTrees.forEach((t, i) => {
-    dummy.rotation.set(0, t.pitRot || 0, 0);
-    dummy.scale.set(t.pitS || 1, 1, 1);
-    dummy.position.set(t.x, 0.19, t.z);
-    dummy.updateMatrix();
-    pitCurbInst.setMatrixAt(i, dummy.matrix);
-
-    dummy.position.set(t.x, 0.20, t.z);
-    dummy.updateMatrix();
-    pitSoilInst.setMatrixAt(i, dummy.matrix);
-  });
-  gratedTrees.forEach((t, i) => {
-    dummy.rotation.set(0, 0, 0);
-    dummy.position.set(t.x, 0.225, t.z);
-    dummy.updateMatrix();
-    pitGrateInst.setMatrixAt(i, dummy.matrix);
-  });
-  pitCurbInst.instanceMatrix.needsUpdate = true;
-  pitSoilInst.instanceMatrix.needsUpdate = true;
-  pitGrateInst.instanceMatrix.needsUpdate = true;
-  // Their footprint would keep these 20 cm boxes drawn at any distance (scene-culling.js): culled with the cross-street
-  // trees over them instead (trees.js MAX_DIST)
-  for (const pit of [pitCurbInst, pitSoilInst, pitGrateInst]) {
-    pit.computeBoundingSphere();
-    pit.userData.cullDistance = 950;
-  }
-  group.add(pitCurbInst, pitSoilInst, pitGrateInst);
+  treePits(group, sidewalkTreePositions, createTreeGrateMaterial(), groundHeight, TIER.name === 'full');
 
   function hashPos(x, y, z) {
     const s = Math.sin(x * 127.1 + y * 311.7 + z * 74.7) * 43758.5453;
@@ -1729,7 +1675,9 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
   const streetlightSpotPool = [];
   for (let i = 0; i < STREETLIGHT_SPOT_POOL; i++) {
     // Cobra-head LED luminaire: wide downward spread (0.96 rad half-angle) illuminating both road and sidewalk
-    const spot = new THREE.SpotLight(0xffe8c2, 0, 25, 0.96, 0.82, 1.25);
+    // (a gentle falloff, 0.8: as bright on the pavement, but a wall or a car a metre or two from the head isn't lit
+    // several times brighter than the street, the hard white patch a lamp by a shopfront threw on its wall)
+    const spot = new THREE.SpotLight(0xffe8c2, 0, 25, 0.96, 0.82, 0.8);
     spot.position.set(0, -1000, 0);
     spot.target.position.set(0, -1001, 0);
     streetLightsGroup.add(spot, spot.target);
@@ -1738,7 +1686,7 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
 
   const streetPointPool = [];
   for (let i = 0; i < STREET_POINT_POOL; i++) {
-    const pt = new THREE.PointLight(0xffe4b4, 0, 12, 1.35);
+    const pt = new THREE.PointLight(0xffe4b4, 0, 12, 0.8); // (as the spots' falloff)
     pt.position.set(0, -1000, 0);
     streetLightsGroup.add(pt);
     streetPointPool.push(pt);
@@ -1906,17 +1854,16 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
     }
   }
 
-  // `camera2`: the second player's in split screen, whose trees are planted and detailed from where they are too
-  function update(camera, camera2 = null, dt = 1 / 60) {
+  function update(camera, dt = 1 / 60) {
     darkClock += dt;
     if (darkened.length) updateDark();
     if (!camera) return;
-    treeField.update(camera.position, camera2?.position ?? null);
+    treeField.update(camera.position);
     // without the clustered lighting main.js takes every small light out of the scene: nothing left to place
     if (!streetlightSpotPool[0]?.parent && !streetPointPool[0]?.parent) return;
     const glow = cityUniforms.uInteriorGlow.value;
-    // Increase streetlight intensity toward dusk.
-    const lampScale = Math.min(1.25, Math.max(0.0, (glow - 0.36) * 1.15));
+    // The pavement already has soft pools. Add a smaller contribution on nearby walls and cars.
+    const lampScale = 0.16 * smoothFade(glow, 1.55, 0.55);
     if (lampScale <= 0.001) {
       for (let i = 0; i < STREETLIGHT_SPOT_POOL; i++) {
         streetlightSpotPool[i].intensity = 0;
@@ -1943,7 +1890,7 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
       spot.position.set(s.x, s.g + s.y, s.z);
       spot.target.position.set(s.tx, s.g, s.tz);
       spot.target.updateMatrixWorld();
-      spot.intensity = 88.0 * lampScale * fade * s._dim;
+      spot.intensity = 34.0 * lampScale * fade * s._dim;
     }
     for (let i = spotUsed; i < STREETLIGHT_SPOT_POOL; i++) {
       streetlightSpotPool[i].intensity = 0;
@@ -1964,7 +1911,7 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
       s.g ??= groundHeight(s.x, s.z);
       pt.position.set(s.x, s.g + s.y, s.z);
       pt.distance = s.dist;
-      pt.intensity = s.intensity * lampScale * fade * s._dim;
+      pt.intensity = s.intensity * 0.42 * lampScale * fade * s._dim;
     }
     for (let i = ptUsed; i < STREET_POINT_POOL; i++) {
       streetPointPool[i].intensity = 0;
@@ -1974,7 +1921,7 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
 
   scene.add(group);
   // Tree trunks and lamp posts, solid to the player: { x, z, r }
-  const obstacles = [];
+  const obstacles = [...buildPosts(group, 'basketball', hoops), ...buildCourtNets(group, nets)];
   // Lamp: each can be knocked over by a hard enough hit (knockdowns.js): a tree by its trunk and height, a pole with
   // every piece of it (its instances in each mesh drawn from the lists own() noted)
   // (streamed, the field hands its planted trunks to main.js as they come and go)
@@ -2023,30 +1970,31 @@ function buildStreetDetails(scene, colliders = [], streetFurniture = null, inStr
       arm: head ? { x: head.px + (head.x - head.px) * 0.86, z: head.pz + (head.z - head.pz) * 0.86, y: ARM_TOP } : null });
   }
   // hydrants break off their flange at a bump and fly, and the water main under them gushes (knockdowns.js)
-  if (hydrantMesh) hydrantSites.forEach((h, i) => obstacles.push({ x: h.x, z: h.z, r: 0.2, kind: 'hydrant', height: 0.8, parts: [hydrantMesh, i] }));
+  const hydrantMesh = furnMeshes.hydrant;
+  if (hydrantMesh) furnSites.hydrant.forEach((h, i) => obstacles.push({ x: h.x, z: h.z, r: 0.2, kind: 'hydrant', height: 0.8, parts: [hydrantMesh, i] }));
   // and trash cans and park benches are thrown, tumbling, by a car that hits them
   if (furnMeshes.trash) furnSites.trash.forEach((t, i) => obstacles.push({ x: t.x, z: t.z, r: 0.3, kind: 'trash', height: 0.9, parts: [furnMeshes.trash, i] }));
-  if (furnMeshes.bench) furnSites.bench.forEach((b, i) => obstacles.push({ x: b.x, z: b.z, yaw: b.yaw, r: 0.6, kind: 'bench', height: 0.8, parts: [furnMeshes.bench, i] }));
+  if (furnMeshes.bench) furnSites.bench.forEach((b, i) => obstacles.push({ x: b.x, z: b.z, yaw: b.yaw, baseY: b.baseY, feet: frames.bench[i].feet, r: 0.6, kind: 'bench', height: 0.8, parts: [furnMeshes.bench, i] }));
   // picnic tables are shoved over like the cafes' and recycling carts and mailboxes thrown like trash cans; a flagpole,
   // a drinking fountain and a bike rack tip over, a grill's thrown off its post, and a shelter whose post is hit sags
-  // over (its four posts as one: `together`)
+  // over with all of its posts as one
   if (furnMeshes.mailbox) furnSites.mailbox.forEach((t, i) => obstacles.push({ x: t.x, z: t.z, r: 0.3, kind: 'mailbox', height: 1.3, parts: [furnMeshes.mailbox, i] }));
-  if (furnMeshes.table) furnSites.table.forEach((t, i) => obstacles.push({ x: t.x, z: t.z, yaw: t.yaw, r: 0.8, kind: 'picnic', height: 0.8, parts: [furnMeshes.table, i] }));
+  if (furnMeshes.table) furnSites.table.forEach((t, i) => obstacles.push({ x: t.x, z: t.z, yaw: t.yaw, baseY: t.baseY, feet: frames.table[i].feet, r: 0.8, kind: 'picnic', height: 0.8, parts: [furnMeshes.table, i] }));
   if (furnMeshes.recycling) furnSites.recycling.forEach((t, i) => obstacles.push({ x: t.x, z: t.z, r: 0.35, kind: 'cart', height: 1, parts: [furnMeshes.recycling, i] }));
-  furnSites.shelter.forEach((t, i) => {
-    const c = Math.cos(t.yaw), sn = Math.sin(t.yaw), together = [];
-    for (const [lx, lz] of [[-3, -2.4], [3, -2.4], [-3, 2.4], [3, 2.4]]) {
-      const o = { x: t.x + lx * c + lz * sn, z: t.z - lx * sn + lz * c, r: 0.12, kind: 'shelter', height: 3.5, together };
-      if (furnMeshes.shelter) o.parts = [furnMeshes.shelter, i]; else o.fixed = true;
+  for (const { roof, columns, height } of shelters) {
+    const together = [];
+    for (const [x, z] of columns) {
+      const o = { x, z, r: .17, kind: 'shelter', height, together, parts: [roof, 0] };
       together.push(o);
       obstacles.push(o);
     }
-  });
+  }
   for (const [kind, r, height] of [['flagpole', 0.1, 9], ['grill', 0.25, 1.1], ['fountain', 0.25, 1], ['rack', 0.4, 0.8]]) {
     furnSites[kind].forEach((t, i) => obstacles.push({ x: t.x, z: t.z, r, kind, height,
-      ...(furnMeshes[kind] ? { parts: [furnMeshes[kind], i] } : { fixed: true }) }));
+      ...(furnMeshes[kind] ? { parts: [furnMeshes[kind], i] } : { fixed: true }), ...(kind === 'flagpole' ? { posed: flagPosed(i) } : {}) }));
   }
-  return { group, footprints, signalClock, signalIntersections, audioSignals, treeField, obstacles, update, canopy, blackout };
+  // (`streetTrees`: the trees along the curbs, for the parking meters to stand clear of: parking-meters.js)
+  return { group, footprints, signalClock, signalIntersections, audioSignals, treeField, obstacles, update, canopy, blackout, pavilionTop, streetTrees: sidewalkTreePositions, understory };
 }
 
 export { buildStreetDetails, createTrafficSignalLensMaterial };

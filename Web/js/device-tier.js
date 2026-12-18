@@ -26,7 +26,7 @@ const TIERS = {
   // drawn at 1536x864, under half the cars and people, and less drawn far off
   slow: { name: 'slow', stream: 750, keepBeyond: 200, ground: 0.2, shadows: false, groundShade: true, spreadLoads: true, warmReach: 600, landmarkReach: 1400, bloom: false, antialias: false, scale: 0.8, traffic: 0.4, people: 0.3, farCut: 0.45, outskirts: true },
   // the Xbox's web view: the phone's city, drawn nearer still (its GPU takes about a twentieth of what a Mac draws of
-  // the whole city, and split screen draws it twice), the hills' ground cut to follow them within 35 cm rather than
+  // the whole city), the hills' ground cut to follow them within 35 cm rather than
   // 10 (terrain.js: the ground was most of what's drawn), drawn at the full 1920x1080 (the frame isn't held up by its size, and 1440x810 stretched up looked soft); no sun shadows
   // (their two cascades drew the scene twice more, ~40% of a frame): soft blobs and bands on the ground instead
   // (ground-shade.js), and the countryside kept for the coarse ground under the city it brings
@@ -39,7 +39,7 @@ const TIERS = {
 // A phone or a tablet: an iPad says it's a Mac, but has a touch screen
 export const TOUCH_DEVICE = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
   || (/Mac/.test(navigator.platform) && navigator.maxTouchPoints > 1);
-// An Xbox: its browser is given far less memory than a Mac's, and split screen draws the city twice
+// An Xbox: its browser is given far less memory than a Mac's
 export const XBOX = /Xbox/i.test(navigator.userAgent) || device?.layout === 'xbox' || device?.controller === 'xbox';
 export const FIREFOX = /Firefox\//i.test(navigator.userAgent);
 
@@ -66,6 +66,9 @@ export function setQualityChoice(v) {
 // The tier in use, chosen as this module loads (before anything that imports it builds the city): read by everything
 // that builds it, at the top of its module too
 export const TIER = { ...TIERS.full };
+// The street, shop and car lights lighting what's near them (clustered lighting) and the water's reflections: on the
+// full setting only, where a Mac has the most to spare (each costs frame time every frame)
+export const richLights = () => TIER.name === 'full' && !!TIER.ao;
 
 // A picture painted at its full size (a sign sheet, a mural), made smaller where memory is short (a phone, the
 // Xbox: the 'phone' tier), `k` of its width and height; its uvs, 0..1 across it, stay as they are. The big one is let go.
@@ -79,6 +82,18 @@ export function phoneCanvas(canvas, k = 0.5) {
   c.drawImage(canvas, 0, 0, out.width, out.height);
   canvas.width = canvas.height = 0;
   return out;
+}
+
+// A texture of such a picture, whose picture is let go once it's on the GPU, on a phone: it's never painted again, and
+// its canvas held as much memory again in the page
+export function uploadOnce(tex) {
+  if (TIER.name !== 'phone') return tex;
+  const image = tex.image, was = tex.onUpdate;
+  tex.onUpdate = (t) => {
+    was?.(t);
+    if (t.image === image && image?.width > 1) image.width = image.height = 1;
+  };
+  return tex;
 }
 
 async function chooseTier() {
@@ -117,7 +132,8 @@ async function chooseTier() {
   }
   const asked = new URLSearchParams(location.search).get('tier');
   if (TIERS[asked]) name = asked;
-  Object.assign(TIER, TIERS[name]);
+  // TIER starts as the full preset. Only full and light opt into the AO pass.
+  Object.assign(TIER, { ao: false }, TIERS[name]);
   // Firefox's macOS WebGL2 backend stalls heavily on 4x MSAA RGBA16F offscreen blits + 11-pass HDR bloom
   if (FIREFOX && !asked) {
     Object.assign(TIER, { bloom: false, ao: false, antialias: false, scale: Math.min(TIER.scale, 0.75), farCut: Math.min(TIER.farCut, 0.65) });
